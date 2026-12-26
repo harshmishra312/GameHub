@@ -41,6 +41,8 @@ pub struct Wizard {
     pub game: Game,
     /// True while things are being deleted: the window must stay.
     pub removing: bool,
+    /// When its saves were last backed up.
+    pub last_backup: Option<String>,
     step: Step,
     ctx: Option<Arc<Ctx>>,
     twins: Vec<String>,
@@ -113,7 +115,7 @@ pub fn remove_items(c: &Ctx, items: &[Target], reg_file: Option<PathBuf>, recycl
     Ok(out)
 }
 
-fn paint_glyph(p: &Painter, c: Pos2, g: Glyph, col: Color32) {
+pub fn paint_glyph(p: &Painter, c: Pos2, g: Glyph, col: Color32) {
     let s = Stroke::new(1.7, col);
     let v = |x: f32, y: f32| c + vec2(x, y);
     match g {
@@ -123,6 +125,12 @@ fn paint_glyph(p: &Painter, c: Pos2, g: Glyph, col: Color32) {
             p.line_segment([v(-4.5, -2.5), v(-4.5, 2.5)], s);
             p.circle_filled(v(3.2, 1.5), 1.3, col);
             p.circle_filled(v(6.0, -1.3), 1.3, col);
+        }
+        Glyph::Bin => {
+            p.line_segment([v(-7.5, -5.0), v(7.5, -5.0)], s);
+            p.line_segment([v(-2.5, -8.0), v(2.5, -8.0)], s);
+            p.add(Shape::line(vec![v(-5.5, -5.0), v(-4.5, 8.0), v(4.5, 8.0), v(5.5, -5.0)], s));
+            for x in [-1.8, 1.8] { p.line_segment([v(x, -1.5), v(x, 4.5)], Stroke::new(1.3, col)); }
         }
         Glyph::Disk => {
             p.rect_stroke(Rect::from_center_size(c, vec2(15.0, 15.0)), 2.5, s, StrokeKind::Middle);
@@ -200,7 +208,7 @@ fn look(g: Group) -> (&'static str, Color32) {
         Group::Own => ("Saved by the game", WARM),
         Group::Windows => ("Remembered by Windows", ACCENT),
         Group::Check => ("Check these first", WARN),
-        Group::Setup => ("Keep this? It's the game's setup", BAD),
+        Group::Setup => ("Game setup", BAD),
     }
 }
 fn count(n: usize, one: &str, many: &str) -> String {
@@ -246,7 +254,7 @@ fn toggle(picks: &mut Picks, p: &Path, key: &str, want: &mut Vec<PathBuf>) {
 impl Wizard {
     pub fn new(game: Game, _: &Settings) -> Wizard {
         Wizard {
-            game, removing: false, step: Step::Options, ctx: None, twins: vec![], saves: None, choice: Choice::None, backup: None, waiting: false,
+            game, removing: false, last_backup: None, step: Step::Options, ctx: None, twins: vec![], saves: None, choice: Choice::None, backup: None, waiting: false,
             items: None, faces: vec![], picks: Picks::default(), plan: vec![], done: vec![], kept: vec![], reg_file: None, demo: false, confirm: false, own_ran: false, error: String::new(), log: vec![], gone: 0, failed: 0, freed: 0, log_file: None,
         }
     }
@@ -516,6 +524,7 @@ impl Wizard {
             } else {
                 ui.label("Here are the save files. Do you care about them?");
             }
+            ui.label(dim(match &self.last_backup { Some(t) => format!("Last backed up on {t}"), None => "Not backed up yet".into() }));
             for (t, h) in self.saves.iter_mut().flatten() { hit_row(ui, Some(t), h) }
             if ui.button("Choose the save folder myself…").clicked() { bg.pick(Pick::GameSaves(self.game.id), false) }
         });
@@ -623,9 +632,8 @@ impl Wizard {
             for g in groups {
                 let (name, col) = look(g);
                 let v: Vec<usize> = (0..items.len()).filter(|i| faces[*i].group == g).collect();
-                if g == Group::Setup { ui.add_space(12.0); }
                 let setup = g == Group::Setup;
-                Frame::new().fill(if setup { col.gamma_multiply(0.09) } else { PANEL.gamma_multiply(0.86) }).stroke(Stroke::new(if setup { 1.5 } else { 1.0 }, if setup { col.gamma_multiply(0.8) } else { LINE })).corner_radius(16.0).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
+                Frame::new().fill(PANEL.gamma_multiply(0.86)).stroke(Stroke::new(1.0, LINE)).corner_radius(16.0).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 7.0;
                     ui.horizontal(|ui| {
@@ -634,7 +642,7 @@ impl Wizard {
                             let some = v.iter().any(|i| picks.any(*i, &items[*i].target));
                             if tri(ui, all, some && !all) { v.iter().for_each(|i| picks.set_item(*i, &items[*i].target, !all)) }
                         }
-                        ui.label(bold(name, 17.0).color(col));
+                        ui.label(bold(name, 17.0).color(if setup { TEXT } else { col }));
                         if setup { ui.label(dim("Without it you'd have to download the game again.")); }
                         else {
                             let n = v.iter().filter(|i| picks.any(**i, &items[**i].target)).count();
@@ -696,7 +704,7 @@ impl Wizard {
         });
         if !self.confirm { return }
         let (mut go, mut no) = (false, false);
-        let m = Modal::new(Id::unique("confirm")).show(ui.ctx(), |ui| {
+        let m = Modal::new(Id::unique("confirm")).frame(popup()).show(ui.ctx(), |ui| {
             ui.set_width(440.0);
             ui.label(bold(format!("Delete {}?", count(n, "item", "items")), 18.0));
             ui.label(if reg { if set.reg_backup { "A backup is saved first." } else { "The registry backup is off, so this can't be undone." } } else if set.to_recycle { "They go to the Recycle Bin. Items too big for it are left alone." } else { "They are deleted for good. This can't be undone." });

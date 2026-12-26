@@ -19,6 +19,7 @@ mod uninstall;
 mod update;
 mod util;
 mod vdf;
+mod version;
 mod wizard;
 
 fn main() {
@@ -48,11 +49,11 @@ fn check(what: &str, name: &str, level: &str) {
     let s = config::Settings::load();
     let mut d = db::Db::open().expect("database");
     if what == "scan" {
-        let r = library::scan(&s, &d.games().unwrap_or_default());
+        let r = library::scan(&s, &d.games().unwrap_or_default(), &d.extracted());
         println!("{} games, {} folders searched, {} ms", r.games.len(), r.searched, r.ms);
         d.store_scan(&r.games).expect("store");
         for g in &r.games {
-            println!("{:8} {}{:42} {:28} {}", library::runs_from(g), if g.hidden { "(hidden) " } else { "" }, g.name, g.studio, g.exe);
+            println!("{:8} {}{:42} {:18} {:28} {}", library::runs_from(g), if g.hidden { "(hidden) " } else { "" }, g.name, version::label(&g.version), g.studio, g.exe);
         }
         return;
     }

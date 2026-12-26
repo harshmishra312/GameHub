@@ -43,6 +43,7 @@ pub struct App {
     pub dir: PathBuf,
     pub size: u64,
     pub last_played: i64,
+    pub build: String,
 }
 
 pub fn apps() -> Vec<App> {
@@ -64,7 +65,7 @@ pub fn apps() -> Vec<App> {
             }
             let dir = l.join("steamapps\\common").join(&inst);
             if dir.is_dir() {
-                v.push(App { id, name, dir, size: g("SizeOnDisk").parse().unwrap_or(0), last_played: g("LastPlayed").parse().unwrap_or(0) });
+                v.push(App { id, name, dir, size: g("SizeOnDisk").parse().unwrap_or(0), last_played: g("LastPlayed").parse().unwrap_or(0), build: g("buildid") });
             }
         }
     }

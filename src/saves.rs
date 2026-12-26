@@ -223,7 +223,7 @@ pub fn too_broad(p: &Path) -> bool {
 #[derive(PartialEq, Clone, Copy)]
 enum Kind { Save, Config, Junk, Other }
 
-const JUNK_DIRS: [&str; 14] = ["logs", "log", "crashes", "crashpad", "crashreports", "cache", "gpucache", "code cache", "shadercache", "webcache", "ebwebview", "dxcache", "analytics", "unity"];
+const JUNK_DIRS: [&str; 16] = ["logs", "log", "crashes", "crashpad", "crashreports", "cache", "gpucache", "code cache", "shadercache", "webcache", "ebwebview", "dxcache", "analytics", "unity", "sentry", ".sentry-native"];
 
 fn kind(p: &Path) -> Kind {
     let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
@@ -247,11 +247,12 @@ fn kind(p: &Path) -> Kind {
 fn save_header(p: &Path) -> bool {
     let mut b = [0u8; 16];
     let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut b)).unwrap_or(0);
-    b[..n].starts_with(b"GVAS") || b[..n].starts_with(b"SQLite format 3") || b[..n].starts_with(b"TESV_SAVE") || b[..n].starts_with(b"FO4_SAVEGAME") || b[..n].starts_with(b"BND4")
+    // The last one is how .NET (and so many Unity games) writes objects.
+    b[..n].starts_with(b"\x00\x01\x00\x00\x00\xff\xff\xff\xff\x01\x00\x00\x00") || b[..n].starts_with(b"GVAS") || b[..n].starts_with(b"SQLite format 3") || b[..n].starts_with(b"TESV_SAVE") || b[..n].starts_with(b"FO4_SAVEGAME") || b[..n].starts_with(b"BND4")
 }
 
 #[derive(Default)]
-struct Look { files: u64, bytes: u64, newest: i64, save: u64, config: u64, other: u64 }
+struct Look { files: u64, bytes: u64, newest: i64, save: u64, config: u64, other: u64, data: u64 }
 
 fn look(paths: &[PathBuf]) -> Look {
     let mut l = Look::default();
@@ -277,6 +278,7 @@ fn look(paths: &[PathBuf]) -> Look {
             peeks += 1;
             if save_header(&p) { k = Kind::Save }
         }
+        if k == Kind::Other && ["dat", "data", "bin", "json", "xml", "db", "bytes", "txt"].contains(&p.extension().unwrap_or(p.file_name().unwrap_or_default()).to_string_lossy().trim_start_matches('.').to_lowercase().as_str()) { l.data += 1 }
         l.files += 1;
         l.bytes += m.len();
         l.newest = l.newest.max(m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0));
@@ -301,6 +303,8 @@ fn add(v: &mut Vec<Hit>, paths: Vec<PathBuf>, known_save: Option<bool>, why: &st
         Some(false) if l.save > 0 => Grade::Likely,
         Some(false) => Grade::SettingsOnly,
         None if l.save > 0 || (in_save_dir && l.other > 0) => Grade::Likely,
+        // Unity gives every game one folder of its own; data files in it are nearly always progress.
+        None if l.data > 0 && why.starts_with("Unity") => Grade::Likely,
         None => Grade::SettingsOnly,
     };
     v.push(Hit { paths, reg: None, grade, why: why.into(), files: l.files, bytes: l.bytes, newest: l.newest });
@@ -428,6 +432,21 @@ pub struct Backup {
     pub bytes: u64,
 }
 
+/// The game's folder among the backups, reusing one whose name is written a little differently.
+fn backup_home(g: &Game, root: &Path) -> PathBuf {
+    let want = norm(&g.name);
+    let name = std::fs::read_dir(root).into_iter().flatten().flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| norm(n) == want).unwrap_or_else(|| safe_name(&g.name));
+    root.join(name)
+}
+
+/// When this game's saves were last backed up, in words.
+pub fn last_backup(g: &Game, root: &str) -> Option<String> {
+    if root.is_empty() { return None }
+    let v = std::fs::read_dir(backup_home(g, Path::new(root))).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+    fmt_stamp(&v.filter(|n| !n.contains("INCOMPLETE") && fmt_stamp(n).is_some()).max()?)
+}
+
 /// Copies the saves to <backup folder>\<game>\<date and time>\ and reads every copy back to check it.
 pub fn backup(g: &Game, hits: &[Hit], root: &str) -> Result<Backup, String> {
     if root.is_empty() {
@@ -437,11 +456,7 @@ pub fn backup(g: &Game, hits: &[Hit], root: &str) -> Result<Backup, String> {
     if !root.is_dir() {
         return Err(format!("The save backup folder is not available: {}", root.display()));
     }
-    // Reuse the user's existing folder when it is the same name written a little differently.
-    let want = norm(&g.name);
-    let name = std::fs::read_dir(root).into_iter().flatten().flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned())
-        .find(|n| norm(n) == want).unwrap_or_else(|| safe_name(&g.name));
-    let base = root.join(name).join(stamp());
+    let base = backup_home(g, root).join(stamp());
     let mut dir = base.clone();
     let mut i = 2;
     while dir.exists() {
@@ -552,6 +567,20 @@ pub fn free_space(p: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nameless_unity_save() {
+        let d = std::env::temp_dir().join(format!("gh-unity-{}", std::process::id()));
+        std::fs::create_dir_all(d.join(".sentry-native")).unwrap();
+        std::fs::write(d.join("Player.log"), "x").unwrap();
+        std::fs::write(d.join(".sentry-native\\settings.dat"), "x").unwrap();
+        let grade = || { let mut v = vec![]; add(&mut v, vec![d.clone()], None, "Folder with this game's name", &Game::default()); v.first().map(|h: &Hit| h.grade) };
+        assert_eq!(grade(), None);
+        std::fs::write(d.join(".data"), b"\x00\x01\x00\x00\x00\xff\xff\xff\xff\x01\x00\x00\x00\x00\x00\x00\x00\x0c").unwrap();
+        assert_eq!(grade(), Some(Grade::Likely));
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(fmt_stamp("2026-12-26 21-07-25 (2)").as_deref(), Some("26 Dec 2026, 21:07"));
+        assert_eq!(fmt_stamp("Old saves from 2019"), None);
+    }
     #[test]
     fn wildcards() {
         assert!(segment_match("*.sav", "slot1.SAV"));

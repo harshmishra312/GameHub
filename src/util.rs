@@ -206,6 +206,12 @@ pub fn fmt_date(ts: i64) -> String {
     format!("{} {} {}", t.wDay, MONTHS[(t.wMonth.clamp(1, 12) - 1) as usize], t.wYear)
 }
 
+/// A backup folder's name, "2026-12-26 16-30-05", as "26 Dec 2026, 16:30".
+pub fn fmt_stamp(s: &str) -> Option<String> {
+    let p: Vec<usize> = s.get(..19)?.split(['-', ' ']).map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    (p.len() == 6).then(|| Some(format!("{} {} {}, {:02}:{:02}", p[2], MONTHS.get(p[1].checked_sub(1)?)?, p[0], p[3], p[4])))?
+}
+
 pub fn fmt_datetime(ts: i64) -> String {
     let t = local_time(ts);
     format!("{}, {:02}:{:02}", fmt_date(ts), t.wHour, t.wMinute)

@@ -124,6 +124,7 @@ pub enum Group {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Glyph {
     Pad,
+    Bin,
     Disk,
     Folder,
     File,

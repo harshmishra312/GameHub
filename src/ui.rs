@@ -4,6 +4,7 @@ use crate::db::{Db, Game, Mate, Session, Stats};
 use crate::extract::{Fail, Job, Msg};
 use crate::icons::Pic;
 use crate::fx;
+use crate::picks::Glyph;
 use crate::saves::{Grade, Hit};
 use crate::setups::{Kind, Setup, Status};
 use crate::util::*;
@@ -39,6 +40,7 @@ pub enum Ev {
     Art(&'static str, Option<Pic>),
     Saves(i64, Vec<Hit>),
     Size(i64, u64),
+    LastBackup(i64, Option<String>),
     BackedUp(Result<String, String>),
     Extract(Msg),
     SaveDb(Result<usize, String>),
@@ -110,7 +112,11 @@ struct View {
     stats: Stats,
     saves: Option<Vec<(bool, Hit)>>,
     looking: bool,
-    size: Option<u64>,
+    measuring: bool,
+    /// The backup window is open.
+    backing: bool,
+    /// Show every session, not just the newest.
+    all: bool,
     add_to: Option<i64>,
     mate: String,
     mins: String,
@@ -180,6 +186,8 @@ struct App {
     shown: Page,
     want_back: bool,
     fresh: HashMap<String, i64>,
+    /// When the open game's saves were last backed up; the inner None means never.
+    last_backup: (i64, Option<Option<String>>),
 }
 
 pub fn run() {
@@ -284,6 +292,10 @@ pub fn primary(ui: &mut Ui, on: bool, t: &str) -> bool {
 pub fn danger(ui: &mut Ui, on: bool, t: &str) -> bool {
     ui.add_enabled(on, Button::new(RichText::new(t).color(Color32::WHITE)).fill(Color32::from_rgb(176, 42, 55)).stroke(Stroke::NONE)).clicked()
 }
+/// The look of a window that opens over the page.
+pub fn popup() -> Frame {
+    Frame::new().fill(PANEL).stroke(Stroke::new(1.0, HOVER)).corner_radius(18.0).inner_margin(24.0)
+}
 pub fn card<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new().fill(PANEL.gamma_multiply(0.86)).stroke(Stroke::new(1.0, LINE)).corner_radius(16.0).inner_margin(18.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -342,6 +354,14 @@ fn corner_play(ui: &mut Ui, tile: Rect, id: Id, near: f32) -> bool {
     ui.painter().add(Shape::convex_polygon(vec![c + vec2(-5.0, -7.0), c + vec2(7.5, 0.0), c + vec2(-5.0, 7.0)], WARM.lerp_to_gamma(Color32::from_rgb(48, 26, 8), h), Stroke::NONE));
     resp.on_hover_text("Play").on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
+/// What was clicked on the artwork strip.
+#[derive(Default)]
+struct Hero {
+    play: bool,
+    folder: bool,
+    eye: bool,
+    open: bool,
+}
 /// The one warm button, so it is always clear where to click to play.
 fn play_button(ui: &mut Ui) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(116.0, 40.0), Sense::click());
@@ -353,6 +373,53 @@ fn play_button(ui: &mut Ui) -> bool {
     let c = pos2(r.left() + 34.0, r.center().y);
     ui.painter().add(Shape::convex_polygon(vec![c + vec2(-5.0, -7.0), c + vec2(7.0, 0.0), c + vec2(-5.0, 7.0)], ink, Stroke::NONE));
     ui.painter().text(pos2(c.x + 16.0, c.y), Align2::LEFT_CENTER, "Play", FontId::new(17.0, FontFamily::Name("bold".into())), ink);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+/// The same shape as Play, but quiet.
+fn folder_button(ui: &mut Ui) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(164.0, 40.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open folder"));
+    let h = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
+    ui.painter().rect(r, 20.0, CARD.lerp_to_gamma(HOVER, h), Stroke::new(1.2, LINE.lerp_to_gamma(WARM, 0.35 + 0.65 * h)), StrokeKind::Inside);
+    crate::wizard::paint_glyph(ui.painter(), pos2(r.left() + 30.0, r.center().y), Glyph::Folder, WARM);
+    ui.painter().text(pos2(r.left() + 48.0, r.center().y), Align2::LEFT_CENTER, "Open folder", FontId::new(16.0, FontFamily::Name("bold".into())), TEXT);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+/// An open eye: shown in the library. Crossed out: hidden from it.
+fn eye_button(ui: &mut Ui, hidden: bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+    let t = if hidden { "Show in library" } else { "Hide from library" };
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, t));
+    let hot = resp.hovered() || resp.has_focus();
+    let (p, c) = (ui.painter(), r.center());
+    p.circle_filled(c, 18.0, if hot { HOVER } else { CARD.gamma_multiply(0.7) });
+    let col = if hidden { DIM } else if hot { WARM } else { TEXT };
+    let lid = |up: f32| -> Vec<Pos2> { (0..=12).map(|i| { let x = i as f32 / 6.0 - 1.0; c + vec2(x * 10.0, up * 6.5 * (1.0 - x * x)) }).collect() };
+    for up in [-1.0, 1.0] { p.add(Shape::line(lid(up), Stroke::new(1.8, col))); }
+    p.circle_filled(c, 3.2, col);
+    if hidden { p.line_segment([c + vec2(-8.0, 8.0), c + vec2(8.0, -8.0)], Stroke::new(2.2, BAD)); }
+    resp.on_hover_text(t).on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+/// A big button with a picture, a name and one line about it.
+fn big_button(ui: &mut Ui, w: f32, h: f32, g: Glyph, name: &str, line: &str, col: Color32) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let hot = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
+    ui.painter().rect_filled(r, 16.0, PANEL.lerp_to_gamma(CARD, hot));
+    let p = ui.painter().with_clip_rect(r.shrink(1.0).intersect(ui.clip_rect()));
+    let c = pos2(r.left() + 54.0, r.center().y);
+    glow(&p, c, 100.0, col.gamma_multiply(0.18 + 0.2 * hot));
+    p.rect_filled(Rect::from_center_size(c, Vec2::splat(52.0)), 14.0, col.gamma_multiply(0.18 + 0.1 * hot));
+    crate::wizard::paint_glyph(&p, c, g, col);
+    ui.painter().rect_stroke(r, 16.0, Stroke::new(1.0 + 0.5 * hot, LINE.lerp_to_gamma(col, 0.8 * hot)), StrokeKind::Inside);
+    let mut y = r.center().y - 22.0;
+    for (t, f, k) in [(name, FontId::new(18.0, FontFamily::Name("head".into())), TEXT), (line, FontId::proportional(13.0), DIM)] {
+        let mut j = text::LayoutJob::simple_singleline(t.into(), f, k);
+        j.wrap = text::TextWrapping::truncate_at_width(w - 112.0);
+        let gl = p.layout_job(j);
+        p.galley(pos2(r.left() + 96.0, y), gl.clone(), k);
+        y += gl.size().y + 3.0;
+    }
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 /// The icon's own colour, used as light behind it.
@@ -478,7 +545,7 @@ impl App {
             db: Db::open()?, games: vec![], stats: HashMap::new(), page: Page::Library, rx, icon_tx, icons: HashMap::new(), tints: HashMap::new(), blended: false, banner: (0, None),
             search: String::new(), show: String::new(), sort: Sort::Name, setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, week: vec![], art: HashMap::new(), scanning: false, view: None, dash: None,
             ex: Extract { source: String::new(), chosen: false, remember: !pw.is_empty(), pw, running: None, log: vec![], progress: None, end: None },
-            wiz: None, toast: None, updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), bg, set,
+            wiz: None, toast: None, updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), bg, set,
         };
         a.reload();
         // One look when the window opens. After that only the Refresh button looks again.
@@ -491,10 +558,14 @@ impl App {
             "setups" => a.page = Page::Setups,
             "hidden" => a.show = "hidden".into(),
             "settings" => a.page = Page::Settings,
-            n if n.starts_with("game:") || n.starts_with("un:") => {
+            n if n.starts_with("game:") || n.starts_with("un:") || n.starts_with("backup:") => {
                 let (k, n) = n.split_once(':').unwrap();
                 if let Some(id) = a.games.iter().find(|g| g.name == n).map(|g| g.id) {
                     a.open(id);
+                    if k == "backup" {
+                        if let Some(v) = &mut a.view { v.backing = true }
+                        a.find_saves(id);
+                    }
                     if k == "un" {
                         a.start_wizard(id);
                         if let (Some(w), Ok(s)) = (&mut a.wiz, std::env::var("GAMEHUB_STEP")) {
@@ -529,8 +600,8 @@ impl App {
     fn scan(&mut self) {
         if !self.scanning {
             self.scanning = true;
-            let (s, g) = (self.set.clone(), self.games.clone());
-            self.bg.run(move || Ev::Scan(crate::library::scan(&s, &g)));
+            let (s, g, x) = (self.set.clone(), self.games.clone(), self.extracted.clone());
+            self.bg.run(move || Ev::Scan(crate::library::scan(&s, &g, &x)));
         }
     }
     fn find_setups(&self) {
@@ -600,6 +671,11 @@ impl App {
         }
     }
     fn go_back(&mut self) {
+        if let Some(v) = self.view.as_mut().filter(|v| v.backing && matches!(self.page, Page::Game(_))) {
+            // The backup window closes first, unless it is copying.
+            if !(v.looking && v.saves.is_some()) { v.backing = false; v.looking = false; v.saves = None; }
+            return;
+        }
         if let (Page::Uninstall, Some(w)) = (self.page, &mut self.wiz) {
             if w.back(&self.bg) { return }
             self.wiz = None;
@@ -624,15 +700,22 @@ impl App {
     }
     fn load_view(&mut self, id: i64) {
         let s = self.db.sessions(id, 50).unwrap_or_default();
+        if let Some(g) = self.game(id).cloned() {
+            if self.last_backup.0 != id { self.last_backup = (id, None) }
+            let root = self.set.backup_dir.clone();
+            self.bg.run(move || Ev::LastBackup(id, crate::saves::last_backup(&g, &root)));
+        }
         self.view = Some(View {
             days: self.db.days(30, id).unwrap_or_default(),
             sessions: s.into_iter().map(|x| { let m = self.db.session_mates(x.id).unwrap_or_default(); (x, m) }).collect(),
-            stats: self.db.stats(id).unwrap_or_default(), saves: None, looking: false, size: None, add_to: None, mate: String::new(), mins: String::new(),
+            stats: self.db.stats(id).unwrap_or_default(), saves: None, looking: false, measuring: false, backing: false, all: false, add_to: None, mate: String::new(), mins: String::new(),
         });
     }
     fn start_wizard(&mut self, id: i64) {
         if let Some(g) = self.game(id).cloned() {
-            self.wiz = Some(Wizard::new(g, &self.set));
+            let mut w = Wizard::new(g, &self.set);
+            if self.last_backup.0 == id { w.last_backup = self.last_backup.1.clone().flatten() }
+            self.wiz = Some(w);
             self.page = Page::Uninstall;
         }
     }
@@ -691,15 +774,22 @@ impl App {
                     }
                 }
                 Ev::Size(id, n) => {
-                    if let (Page::Game(x), Some(v)) = (self.page, &mut self.view) {
-                        if x == id {
-                            v.size = Some(n);
-                        }
-                    }
+                    let _ = self.db.set_size(id, n);
+                    self.reload();
+                    if let Some(v) = &mut self.view { v.measuring = false }
                 }
+                Ev::LastBackup(id, t) => if self.last_backup.0 == id { self.last_backup.1 = Some(t) },
                 Ev::BackedUp(r) => {
                     if let Some(v) = &mut self.view {
                         v.looking = false;
+                        v.saves = None;
+                        v.backing = false;
+                    }
+                    if let Page::Game(id) = self.page {
+                        if let Some(g) = self.game(id).cloned() {
+                            let root = self.set.backup_dir.clone();
+                            self.bg.run(move || Ev::LastBackup(id, crate::saves::last_backup(&g, &root)));
+                        }
                     }
                     match r {
                         Ok(t) => self.say(t, GOOD),
@@ -822,8 +912,8 @@ impl App {
         }
     }
 
-    /// Artwork strip with the game's name. Without artwork it is lit in the icon's colour.
-    fn hero(&mut self, ui: &mut Ui, g: &Game, h: f32, small: &str, line: &str) -> (bool, bool) {
+    /// Artwork strip with the game's name; `full` adds the eye and the folder button. Without artwork it is lit in the icon's colour.
+    fn hero(&mut self, ui: &mut Ui, g: &Game, h: f32, small: &str, line: &str, full: bool) -> Hero {
         self.want_banner(g.id);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
         let col = self.tints.get(&g.id).copied().unwrap_or(ACCENT);
@@ -848,7 +938,7 @@ impl App {
             self.paint_icon(ui, Rect::from_center_size(pos2(r.right() - 190.0, r.center().y), Vec2::splat(h * 0.64)), g);
         }
         ui.painter().rect_stroke(r, 20.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
-        let play;
+        let mut hit = Hero::default();
         {
             // A child that floats on the strip, so what follows still starts below it.
             let mut c = ui.new_child(UiBuilder::new().max_rect(r.shrink2(vec2(28.0, 20.0))));
@@ -856,12 +946,20 @@ impl App {
             ui.set_max_width(r.width() * 0.6);
             ui.spacing_mut().item_spacing.y = 5.0;
             ui.label(RichText::new(small).color(WARM).size(13.5));
-            ui.add(Label::new(bold(&g.name, 30.0)).truncate());
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), if full { 38.0 } else { 34.0 }), Layout::left_to_right(Align::Center), |ui| {
+                if full { hit.eye = eye_button(ui, g.hidden); }
+                ui.add(Label::new(bold(&g.name, 30.0)).truncate());
+            });
             ui.label(dim(line));
             ui.add_space(6.0);
-            play = play_button(ui);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                hit.play = play_button(ui);
+                if full { hit.folder = folder_button(ui); }
+            });
         }
-        (play, resp.clicked() && !play)
+        hit.open = resp.clicked() && !hit.play;
+        hit
     }
 
     fn library(&mut self, ui: &mut Ui) {
@@ -926,9 +1024,9 @@ impl App {
             if let Some(g) = v.iter().filter(|g| self.last(g) > 0).max_by_key(|g| self.last(g)).cloned() {
                 let line = format!("{} played  ·  last on {}", fmt_dur(self.played(&g)), fmt_date(self.last(&g)));
                 ui.allocate_ui(vec2(ui.available_width() - 14.0, 168.0), |ui| {
-                    let (p, o) = self.hero(ui, &g, 168.0, "Jump back in", &line);
-                    if p { self.play(&g) }
-                    if o { self.open(g.id) }
+                    let h = self.hero(ui, &g, 168.0, "Jump back in", &line, false);
+                    if h.play { self.play(&g) }
+                    if h.open { self.open(g.id) }
                 });
                 ui.add_space(6.0);
             }
@@ -967,7 +1065,8 @@ impl App {
                         line(102.0, g.name.clone(), FontId::new(14.5, FontFamily::Name("bold".into())), fade);
                         let s = crate::library::runs_from(g);
                         if g.studio.len() > 1 { line(123.0, g.studio.clone(), FontId::proportional(12.5), Color32::from_rgb(196, 190, 222)); }
-                        line(143.0, if s == "EXE" { "Runs from its EXE".into() } else { format!("Runs from {s}") }, FontId::proportional(12.5), source_color(s));
+                        let ver = crate::version::label(&g.version);
+                        line(143.0, format!("{s}{}", if ver.is_empty() { String::new() } else { format!("  ·  {ver}") }), FontId::proportional(12.5), source_color(s));
                         let p = self.played(g);
                         let st = self.stats.get(&g.id).and_then(|s| s.avg_launch).map(|m| format!("  ·  starts in {}", fmt_ms(m))).unwrap_or_default();
                         line(163.0, if p > 0 { format!("{}{st}", fmt_dur(p)) } else { "Not played yet".into() }, FontId::proportional(12.5), if p > 0 { WARM } else { DIM });
@@ -1030,55 +1129,81 @@ impl App {
     fn game_page(&mut self, ui: &mut Ui, id: i64) {
         let Some(g) = self.game(id).cloned() else { self.page = Page::Library; return };
         if !g.installed { self.page = Page::Library; return }
-        let mut act = 0;
-        ui.horizontal(|ui| {
-            self.back_here(ui);
-            ui.add_space(4.0);
-            if ui.button("Back up saves").clicked() { act = 2 }
-            if ui.button("Open folder").clicked() { act = 3 }
-            if ui.button(if g.hidden { "Show in library" } else { "Hide from library" }).clicked() { act = 4 }
-            if ui.button(RichText::new("Uninstall…").color(BAD)).clicked() { act = 5 }
-        });
+        ui.horizontal(|ui| self.back_here(ui));
+        let page = ui.available_height();
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             fx::auto_scroll(ui);
             ui.set_width(ui.available_width() - 14.0);
+            let top = ui.cursor().top();
             let src = crate::library::runs_from(&g);
             let l = self.last(&g);
             let line = if l > 0 { format!("{} played  ·  last on {}", fmt_dur(self.played(&g)), fmt_date(l)) } else { "Not played yet".into() };
-            if self.hero(ui, &g, 196.0, &format!("{}{}", if g.studio.len() > 1 { format!("{}  ·  ", g.studio) } else { String::new() }, if src == "EXE" { "runs from its EXE".into() } else { format!("runs from {src}") }), &line).0 {
-                self.play(&g);
-            }
-            match act {
-                2 => self.find_saves(id),
-                3 => { let _ = shell_open(&g.install_dir, "", ""); }
-                4 => { let _ = self.db.set_hidden(id, !g.hidden); self.reload(); }
-                5 => { self.start_wizard(id); return }
-                _ => {}
-            }
+            let mut small = vec![];
+            if g.studio.len() > 1 { small.push(g.studio.clone()) }
+            small.push(if src == "EXE" { "runs from its EXE".into() } else { format!("runs from {src}") });
+            let ver = crate::version::label(&g.version);
+            if !ver.is_empty() { small.push(ver) }
+            if g.hidden { small.push("hidden".into()) }
+            let hit = self.hero(ui, &g, 206.0, &small.join("  ·  "), &line, true);
+            if hit.play { self.play(&g) }
+            if hit.folder { let _ = shell_open(&g.install_dir, "", ""); }
+            if hit.eye { let _ = self.db.set_hidden(id, !g.hidden); self.reload(); }
             let Some(mut v) = self.view.take() else { return };
-            self.save_box(ui, &g, &mut v);
-            // What happened on the left, facts on the right. Narrow windows put them below each other.
-            let w = ui.available_width();
-            let side = 330.0;
+            // What is left of the window is shared out, so the page always reaches the bottom.
+            let gap = ui.spacing().item_spacing.y;
+            let left = page - (ui.cursor().top() - top) - 4.0;
+            let (w, big) = (ui.available_width(), 104.0);
+            let mut go = 0;
             if w > 760.0 {
+                let side = (w * 0.32).clamp(330.0, 480.0);
                 ui.horizontal_top(|ui| {
-                    let gap = ui.spacing().item_spacing.x;
-                    ui.allocate_ui_with_layout(vec2(w - side - gap, 0.0), Layout::top_down(Align::Min), |ui| self.sessions_card(ui, id, &mut v));
-                    ui.allocate_ui_with_layout(vec2(side, 0.0), Layout::top_down(Align::Min), |ui| self.facts(ui, &g, &v));
+                    let gx = ui.spacing().item_spacing.x;
+                    ui.allocate_ui_with_layout(vec2(w - side - gx, 0.0), Layout::top_down(Align::Min), |ui| {
+                        self.sessions_card(ui, id, &mut v, left - big - gap);
+                        go = self.actions(ui, big);
+                    });
+                    ui.allocate_ui_with_layout(vec2(side, 0.0), Layout::top_down(Align::Min), |ui| self.facts(ui, &g, &mut v, left));
                 });
             } else {
-                self.facts(ui, &g, &v);
-                self.sessions_card(ui, id, &mut v);
+                go = self.actions(ui, big);
+                self.facts(ui, &g, &mut v, 0.0);
+                self.sessions_card(ui, id, &mut v, 0.0);
             }
+            if go == 1 { v.backing = true }
+            self.save_box(ui, &g, &mut v);
             self.view = Some(v);
+            match go {
+                1 => self.find_saves(id),
+                2 => self.start_wizard(id),
+                _ => {}
+            }
         });
     }
 
-    fn sessions_card(&mut self, ui: &mut Ui, id: i64, v: &mut View) {
+    /// The two things you do with a whole game. 1: back up saves, 2: uninstall.
+    fn actions(&self, ui: &mut Ui, h: f32) -> u8 {
+        let last = if self.set.backup_dir.is_empty() { "Choose a backup folder in Settings first".into() } else {
+            match &self.last_backup.1 { None => String::new(), Some(None) => "Not backed up yet".into(), Some(Some(t)) => format!("Last: {t}") }
+        };
+        let mut go = 0;
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+            if big_button(ui, w, h, Glyph::Disk, "Back up saves", &last, fx::CYAN) { go = 1 }
+            if big_button(ui, w, h, Glyph::Bin, "Uninstall", "You choose what gets deleted", BAD) { go = 2 }
+        });
+        go
+    }
+
+    fn sessions_card(&mut self, ui: &mut Ui, id: i64, v: &mut View, tall: f32) {
         card(ui, |ui| {
+            // 38: the card's own margins and edge.
+            let tall = (tall - 38.0).max(0.0);
+            ui.set_min_height(tall);
             if v.sessions.is_empty() {
                 ui.label(bold("No sessions yet", 17.0));
-                self.robot(ui, 190.0);
+                let h = (tall - 60.0).clamp(150.0, 300.0);
+                ui.add_space(((tall - h - 40.0) / 2.0).max(0.0));
+                self.robot(ui, h);
                 return;
             }
             ui.label(bold("Last 30 days", 17.0));
@@ -1086,7 +1211,9 @@ impl App {
             ui.add_space(4.0);
             ui.label(bold("Sessions", 17.0));
             let mut again = false;
-            for (s, m) in &v.sessions {
+            let fit = (((tall - 270.0) / 30.0) as usize).max(4);
+            let more = v.sessions.len() > fit;
+            for (s, m) in v.sessions.iter().take(if v.all { usize::MAX } else { fit }) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let w = (ui.available_width() - 90.0) / 100.0;
@@ -1121,85 +1248,100 @@ impl App {
                     }
                 }
             }
+            if more && ui.button(if v.all { "Show fewer".into() } else { format!("Show all {}", v.sessions.len()) }).clicked() { v.all = !v.all }
             if again {
-                let (saves, size) = (v.saves.take(), v.size);
+                let all = v.all;
                 self.load_view(id);
                 if let Some(n) = self.view.take() { *v = n }
-                v.saves = saves;
-                v.size = size;
+                v.all = all;
             }
         });
     }
 
-    fn facts(&mut self, ui: &mut Ui, g: &Game, v: &View) {
+    /// Facts about the game, spread over the height they are given.
+    fn facts(&mut self, ui: &mut Ui, g: &Game, v: &mut View, tall: f32) {
         card(ui, |ui| {
-            let mut row = |k: &str, t: String, c: Color32| {
-                ui.horizontal(|ui| {
-                    ui.label(dim(k));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(bold(t, 15.0).color(c)));
-                });
-            };
+            ui.spacing_mut().item_spacing.y = 0.0;
             let store = g.steam_minutes * 60 > v.stats.secs;
-            row(&if store { format!("Played, by {}'s count", g.source) } else { "Played".into() }, fmt_dur(self.played(g)), WARM);
-            row("Sessions", v.stats.sessions.to_string(), TEXT);
-            row("Average start", v.stats.avg_launch.map(fmt_ms).unwrap_or("–".into()), TEXT);
             let l = self.last(g);
-            row("Last played", if l > 0 { fmt_date(l) } else { "–".into() }, TEXT);
-        });
-        card(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 5.0;
-            let id = g.id;
-            let short = |ui: &mut Ui, t: &str| { ui.add(Label::new(t).truncate()).on_hover_text(t); };
-            for (i, k) in ["Game folder", "Setup", "Saves"].into_iter().enumerate() {
-                if i > 0 { ui.add_space(4.0); }
-                ui.horizontal(|ui| {
-                    ui.label(dim(k));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| match (i, v.size) {
-                        (0, Some(n)) => { ui.label(bold(fmt_bytes(n), 14.5)); }
-                        (0, None) => if ui.small_button("Work out size").clicked() {
-                            let d = g.install_dir.clone();
-                            self.bg.run(move || Ev::Size(id, dir_size(Path::new(&d)).0));
-                        },
-                        (n, _) => if ui.small_button("Choose…").clicked() { self.bg.pick(if n == 1 { Pick::GameSetup(id) } else { Pick::GameSaves(id) }, false) },
-                    });
-                });
-                let or = |s: &str, d: &str| if s.is_empty() { d.to_string() } else { s.to_string() };
-                short(ui, &match i { 0 => g.install_dir.clone(), 1 => or(&g.setup_dir, "Found by name when you uninstall"), _ => or(&g.save_dir, "Found automatically") });
+            let ver = crate::version::label(&g.version);
+            let backup = match &self.last_backup.1 { None => String::new(), Some(None) => "Never".into(), Some(Some(t)) => t.clone() };
+            let rows: [(String, String, Color32); 8] = [
+                (if store { format!("Played, by {}'s count", g.source) } else { "Played".into() }, fmt_dur(self.played(g)), WARM),
+                ("Sessions".into(), v.stats.sessions.to_string(), TEXT),
+                ("Average start".into(), v.stats.avg_launch.map(fmt_ms).unwrap_or("–".into()), TEXT),
+                ("Last played".into(), if l > 0 { fmt_date(l) } else { "–".into() }, TEXT),
+                ("Version".into(), if ver.is_empty() { "Unknown".into() } else { ver }, TEXT),
+                ("Last save backup".into(), backup, TEXT),
+                ("Size".into(), if g.size > 0 { fmt_bytes(g.size) } else { String::new() }, TEXT),
+                ("Folder".into(), g.install_dir.clone(), TEXT),
+            ];
+            let h = ((tall - 38.0) / rows.len() as f32).clamp(40.0, 72.0);
+            for (i, (k, t, c)) in rows.into_iter().enumerate() {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+                if i > 0 { ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, LINE.gamma_multiply(0.55))); }
+                // The folder is long, so it gets a line to itself.
+                let path = i == 7;
+                let key = ui.painter().text(r.left_center() - vec2(0.0, if path { 10.0 } else { 0.0 }), Align2::LEFT_CENTER, k, FontId::proportional(14.0), DIM);
+                if i == 6 && t.is_empty() {
+                    let b = Rect::from_min_max(pos2(r.right() - 110.0, r.center().y - 15.0), pos2(r.right(), r.center().y + 15.0));
+                    // A child, so the rows below stay where they are.
+                    let mut c = ui.new_child(UiBuilder::new().max_rect(b));
+                    if v.measuring { c.add_sized(b.size(), Spinner::new()); }
+                    else if c.add_sized(b.size(), Button::new("Measure")).clicked() {
+                        v.measuring = true;
+                        let (id, d) = (g.id, g.install_dir.clone());
+                        self.bg.run(move || Ev::Size(id, dir_size(Path::new(&d)).0));
+                    }
+                    continue;
+                }
+                let mut j = text::LayoutJob::simple_singleline(t.clone(), FontId::new(if path { 13.5 } else { 15.0 }, FontFamily::Name("bold".into())), c);
+                j.wrap = text::TextWrapping::truncate_at_width(if path { r.width() } else { r.right() - key.right() - 20.0 });
+                let gl = ui.painter().layout_job(j);
+                let short = gl.elided;
+                let at = if path { pos2(r.left(), r.center().y + 2.0) } else { pos2(r.right() - gl.size().x, r.center().y - gl.size().y / 2.0) };
+                ui.painter().galley(at, gl, c);
+                if short { ui.interact(r, ui.scope_id().with(i), Sense::hover()).on_hover_text(t); }
             }
         });
     }
 
+    /// The backup window.
     fn save_box(&mut self, ui: &mut Ui, g: &Game, v: &mut View) {
-        if v.looking {
-            busy(ui, "Working on the saves…");
-        }
-        let Some(h) = &mut v.saves else { return };
-        let mut close = false;
-        let mut start = false;
-        card(ui, |ui| {
-            ui.label(bold("Back up saves", 17.0));
+        if !v.backing { return }
+        let (mut close, mut start) = (false, false);
+        let copying = v.looking && v.saves.is_some();
+        let m = Modal::new(Id::unique("backup")).frame(popup()).show(ui.ctx(), |ui| {
+            ui.set_width(580.0);
+            ui.spacing_mut().item_spacing.y = 12.0;
+            ui.label(bold(format!("Back up {}", g.name), 20.0));
+            ui.label(dim(match &self.last_backup.1 { Some(Some(t)) => format!("Last backup: {t}"), _ => "Not backed up yet".into() }));
+            let Some(h) = &mut v.saves else {
+                busy(ui, "Looking for the saves…");
+                close = ui.button("Cancel").clicked();
+                return;
+            };
             if !h.iter().any(|x| x.1.grade > Grade::SettingsOnly) {
-                note(ui, WARN, "GameHub couldn't find save files for this game. It may not have saved yet, keep its saves online, or use an unusual folder. If you know the folder, choose it below.");
+                note(ui, WARN, "GameHub couldn't find save files for this game. It may not have saved yet, or it keeps them online or in an unusual folder.");
             }
-            for (t, x) in h.iter_mut() {
-                hit_row(ui, Some(t), x);
-            }
-            ui.horizontal(|ui| {
-                let on = h.iter().any(|x| x.0) && !v.looking;
-                start = primary(ui, on && !self.set.backup_dir.is_empty(), "Back up ticked items");
-                if ui.button("Choose the save folder…").clicked() { self.bg.pick(Pick::GameSaves(g.id), false) }
-                close = ui.button("Close").clicked();
-            });
+            ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| for (t, x) in h.iter_mut() { hit_row(ui, Some(t), x) });
+            if ui.add_enabled(!copying, Button::new("Pick another folder…")).clicked() { self.bg.pick(Pick::GameSaves(g.id), false) }
             ui.label(dim(if self.set.backup_dir.is_empty() { "Choose a save backup folder in Settings first.".into() } else { format!("Goes to {}\\{}, in a new folder with today's date.", self.set.backup_dir, safe_name(&g.name)) }));
+            if copying { busy(ui, "Copying and checking…"); return }
+            ui.horizontal(|ui| {
+                start = primary(ui, h.iter().any(|x| x.0) && !self.set.backup_dir.is_empty(), "Back up");
+                close = ui.button("Cancel").clicked();
+            });
         });
         if start {
             let (g, root) = (g.clone(), self.set.backup_dir.clone());
-            let hs: Vec<Hit> = h.iter().filter(|x| x.0).map(|x| x.1.clone()).collect();
+            let hs: Vec<Hit> = v.saves.iter().flatten().filter(|x| x.0).map(|x| x.1.clone()).collect();
             v.looking = true;
-            close = true;
             self.bg.run(move || Ev::BackedUp(crate::saves::backup(&g, &hs, &root).map(|b| format!("Backed up {} files ({}) to {}", b.files, fmt_bytes(b.bytes), b.dir.display()))));
         }
-        if close {
+        if (close || m.should_close()) && !copying && !start {
+            v.backing = false;
+            v.looking = false;
             v.saves = None;
         }
     }
@@ -1765,7 +1907,7 @@ impl eframe::App for App {
             self.reload();
             if self.watch.is_some() { self.find_setups() }
             if let Page::Game(id) = self.page {
-                if self.view.as_ref().is_some_and(|v| v.saves.is_none() && !v.looking && v.add_to.is_none()) {
+                if self.view.as_ref().is_some_and(|v| v.saves.is_none() && !v.looking && !v.measuring && !v.all && v.add_to.is_none()) {
                     self.load_view(id);
                 }
             }

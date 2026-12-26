@@ -18,6 +18,7 @@ pub struct UninstallEntry {
     pub dir: String,
     pub cmd: String,
     pub publisher: String,
+    pub version: String,
 }
 
 pub const UNINSTALL_KEYS: [(&str, &str); 3] = [
@@ -39,7 +40,7 @@ pub fn uninstall_entries() -> Vec<UninstallEntry> {
             let g = |x: &str| s.get_value::<String, _>(x).unwrap_or_default();
             let name = g("DisplayName");
             if !name.is_empty() {
-                v.push(UninstallEntry { hive: h, path: format!("{p}\\{n}"), name, dir: norm_path(&g("InstallLocation")), cmd: g("UninstallString"), publisher: g("Publisher") });
+                v.push(UninstallEntry { hive: h, path: format!("{p}\\{n}"), name, dir: norm_path(&g("InstallLocation")), cmd: g("UninstallString"), publisher: g("Publisher"), version: g("DisplayVersion") });
             }
         }
     }
@@ -132,7 +133,8 @@ pub struct Scan {
     pub ms: u128,
 }
 
-pub fn scan(s: &Settings, old: &[Game]) -> Scan {
+/// `from`: which download became which game folder.
+pub fn scan(s: &Settings, old: &[Game], from: &HashMap<String, String>) -> Scan {
     let t0 = std::time::Instant::now();
     let mut v: Vec<Found> = vec![];
     let entries = uninstall_entries();
@@ -153,6 +155,9 @@ pub fn scan(s: &Settings, old: &[Game]) -> Scan {
         Some(v.len() - 1)
     }
 
+    // Versions the stores wrote down, by game folder.
+    let mut vers: HashMap<String, String> = HashMap::new();
+    let mut builds: HashMap<String, String> = HashMap::new();
     let times = crate::steam::play_times();
     let epic = epic_times(&known().local);
     for a in crate::steam::apps() {
@@ -165,6 +170,7 @@ pub fn scan(s: &Settings, old: &[Game]) -> Scan {
             g.steam_minutes = t.0;
             g.last_played = a.last_played.max(t.1);
             g.app_id = a.id;
+            builds.insert(g.key.clone(), a.build);
         }
     }
     // Epic: one small JSON file per installed game.
@@ -176,6 +182,7 @@ pub fn scan(s: &Settings, old: &[Game]) -> Scan {
         let t = |k: &str| j[k].as_str().unwrap_or("").to_string();
         if let Some(i) = push(&mut v, &t("DisplayName"), "Epic", &t("InstallLocation"), true) {
             v[i].g.launch = format!("com.epicgames.launcher://apps/{}?action=launch&silent=true", t("AppName"));
+            vers.insert(v[i].g.key.clone(), t("AppVersionString"));
             v[i].g.size = j["InstallSize"].as_u64().unwrap_or(0);
             let x = Path::new(&v[i].g.install_dir).join(t("LaunchExecutable"));
             if x.is_file() {
@@ -198,6 +205,7 @@ pub fn scan(s: &Settings, old: &[Game]) -> Scan {
                 continue; // DLC
             }
             if let Some(i) = push(&mut v, &g("gameName"), "GOG", &g("path"), true) {
+                vers.insert(v[i].g.key.clone(), g("ver"));
                 if Path::new(&g("exe")).is_file() {
                     v[i].g.exe = g("exe");
                 }
@@ -287,6 +295,7 @@ pub fn scan(s: &Settings, old: &[Game]) -> Scan {
         }
     }
 
+    let setups: Vec<String> = s.setup_dirs.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     let mut searched = 0;
     let mut out = vec![];
     for mut f in v {
@@ -359,6 +368,18 @@ pub fn scan(s: &Settings, old: &[Game]) -> Scan {
             Some(p) if p.dir_mtime == g.dir_mtime && !p.studio.is_empty() => p.studio.clone(),
             _ => studio(g, &entries),
         };
+        // Looked up again only when the game's files changed or a store reports something new.
+        let store = vers.get(&g.key).cloned().unwrap_or_default();
+        let build = builds.get(&g.key).cloned().unwrap_or_default();
+        g.ver_mark = crate::version::mark(g) + build.parse::<i64>().unwrap_or(0) + store.bytes().map(i64::from).sum::<i64>();
+        g.version = match prev {
+            Some(p) if p.ver_mark == g.ver_mark && !p.version.is_empty() => p.version.clone(),
+            _ => {
+                let src = from.iter().find(|(_, d)| { let d = norm_path(d); is_inside(&g.key, &d) || is_inside(&d, &g.key) }).map(|(s, _)| Path::new(s).file_name().unwrap_or_default().to_string_lossy().into_owned());
+                let listed = entries.iter().find(|x| x.dir == g.key).map(|x| x.version.clone()).unwrap_or_default();
+                crate::version::find(g, &store, src.as_deref(), &listed, &setups).unwrap_or(if build.is_empty() { "?".into() } else { format!("build {build}") })
+            }
+        };
         out.push(f.g);
     }
     // A second copy of the same game has the same makers.
@@ -383,12 +404,12 @@ fn studio(g: &Game, entries: &[UninstallEntry]) -> String {
     }
     crate::saves::engine(g).unity.and_then(|(c, _)| ok(&c))
         .or_else(|| entries.iter().find(|e| e.dir == g.key).and_then(|e| ok(&e.publisher)))
-        .or_else(|| exe_company(&g.exe).and_then(|s| ok(&s)))
+        .or_else(|| exe_text(&g.exe, "CompanyName").and_then(|s| ok(&s)))
         .unwrap_or("?".into())
 }
 
-/// "Company" from the program's Details tab in Windows.
-fn exe_company(exe: &str) -> Option<String> {
+/// One field, such as CompanyName, from the program's Details tab in Windows.
+pub fn exe_text(exe: &str, field: &str) -> Option<String> {
     use windows_sys::Win32::Storage::FileSystem::*;
     if exe.is_empty() { return None }
     unsafe {
@@ -403,7 +424,7 @@ fn exe_company(exe: &str) -> Option<String> {
         };
         let (t, l) = q("\\VarFileInfo\\Translation")?;
         if l < 4 { return None }
-        let (s, l) = q(&format!("\\StringFileInfo\\{:04x}{:04x}\\CompanyName", *t, *t.add(1)))?;
+        let (s, l) = q(&format!("\\StringFileInfo\\{:04x}{:04x}\\{field}", *t, *t.add(1)))?;
         Some(String::from_utf16_lossy(std::slice::from_raw_parts(s, l)).trim_end_matches('\0').trim().to_string())
     }
 }

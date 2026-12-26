@@ -24,6 +24,10 @@ pub struct Game {
     pub dir_mtime: i64,
     /// Empty: not looked up yet. "?": looked, not known.
     pub studio: String,
+    /// Empty: not looked up yet. "?": looked, not known.
+    pub version: String,
+    /// Changes when the version has to be looked up again.
+    pub ver_mark: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -60,14 +64,14 @@ fn e<E: std::fmt::Display>(x: E) -> String {
     format!("Database: {x}")
 }
 
-const COLS: &str = "id,key,name,source,install_dir,exe,launch,app_id,uninstall,size,setup_dir,save_dir,hidden,installed,steam_minutes,last_played,dir_mtime,studio";
+const COLS: &str = "id,key,name,source,install_dir,exe,launch,app_id,uninstall,size,setup_dir,save_dir,hidden,installed,steam_minutes,last_played,dir_mtime,studio,version,ver_mark";
 
 fn game(r: &Row) -> rusqlite::Result<Game> {
     Ok(Game {
         id: r.get(0)?, key: r.get(1)?, name: r.get(2)?, source: r.get(3)?, install_dir: r.get(4)?, exe: r.get(5)?,
         launch: r.get(6)?, app_id: r.get(7)?, uninstall: r.get(8)?, size: r.get::<_, i64>(9)? as u64, setup_dir: r.get(10)?,
         save_dir: r.get(11)?, hidden: r.get(12)?, installed: r.get(13)?, steam_minutes: r.get(14)?, last_played: r.get(15)?,
-        dir_mtime: r.get(16)?, studio: r.get(17)?,
+        dir_mtime: r.get(16)?, studio: r.get(17)?, version: r.get(18)?, ver_mark: r.get(19)?,
     })
 }
 
@@ -98,7 +102,7 @@ impl Db {
         )
         .map_err(e)?;
         // Columns added after the first version.
-        for (t, col, def) in [("games", "studio", "TEXT NOT NULL DEFAULT ''"), ("sessions", "front", "INTEGER")] {
+        for (t, col, def) in [("games", "studio", "TEXT NOT NULL DEFAULT ''"), ("games", "version", "TEXT NOT NULL DEFAULT ''"), ("games", "ver_mark", "INTEGER NOT NULL DEFAULT 0"), ("sessions", "front", "INTEGER")] {
             let has: i64 = c.query_row("SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2", [t, col], |r| r.get(0)).map_err(e)?;
             if has == 0 {
                 if let Err(x) = c.execute(&format!("ALTER TABLE {t} ADD COLUMN {col} {def}"), []) {
@@ -122,13 +126,13 @@ impl Db {
         t.execute("UPDATE games SET installed=0", []).map_err(e)?;
         for g in found {
             t.execute(
-                "INSERT INTO games(key,name,source,install_dir,exe,launch,app_id,uninstall,size,steam_minutes,last_played,dir_mtime,hidden,studio,installed)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,1)
+                "INSERT INTO games(key,name,source,install_dir,exe,launch,app_id,uninstall,size,steam_minutes,last_played,dir_mtime,hidden,studio,version,ver_mark,installed)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,1)
                  ON CONFLICT(key) DO UPDATE SET name=?2,source=?3,install_dir=?4,exe=?5,launch=?6,app_id=?7,uninstall=?8,
                    size=CASE WHEN ?9>0 THEN ?9 ELSE size END, steam_minutes=MAX(steam_minutes,?10),
-                   last_played=MAX(last_played,?11), dir_mtime=?12, studio=?14, installed=1",
+                   last_played=MAX(last_played,?11), dir_mtime=?12, studio=?14, version=?15, ver_mark=?16, installed=1",
                 params![g.key, g.name, g.source, g.install_dir, g.exe, g.launch, g.app_id, g.uninstall, g.size as i64,
-                        g.steam_minutes, g.last_played, g.dir_mtime, g.hidden, g.studio],
+                        g.steam_minutes, g.last_played, g.dir_mtime, g.hidden, g.studio, g.version, g.ver_mark],
             )
             .map_err(e)?;
         }
@@ -138,6 +142,9 @@ impl Db {
     pub fn set_text(&self, id: i64, col: &'static str, v: &str) -> R<()> {
         assert!(matches!(col, "setup_dir" | "save_dir"));
         self.0.execute(&format!("UPDATE games SET {col}=?2 WHERE id=?1"), params![id, v]).map(|_| ()).map_err(e)
+    }
+    pub fn set_size(&self, id: i64, n: u64) -> R<()> {
+        self.0.execute("UPDATE games SET size=?2 WHERE id=?1", params![id, n as i64]).map(|_| ()).map_err(e)
     }
     pub fn set_hidden(&self, id: i64, v: bool) -> R<()> {
         self.0.execute("UPDATE games SET hidden=?2 WHERE id=?1", params![id, v]).map(|_| ()).map_err(e)
