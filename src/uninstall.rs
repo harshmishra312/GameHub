@@ -272,7 +272,9 @@ fn software(c: &Ctx, o: &mut Out, h: &str, k: &RegKey, path: &str, depth: u32) {
         if !shared && c.similar(&n) {
             o.key(c, h, &p, "Name looks similar, please check", false);
         }
-        if c.level >= 1 || depth == 2 {
+        // The Unity editor's own settings: over a thousand, slow to read, and never a game's.
+        let editor = p.to_lowercase().starts_with("software\\unity technologies");
+        if (c.level >= 1 || depth == 2) && !editor {
             for (vn, d) in values(&s) {
                 if c.points_here(&d) {
                     if depth >= 2 && DIR_VALUES.contains(&vn.to_lowercase().as_str()) {
@@ -437,32 +439,37 @@ pub fn scan_files(c: &Ctx, saves: &[PathBuf], remove_saves: bool) -> Vec<Item> {
         push(k.local.join(p), "Unreal's data folder for this game", lone);
     }
     let my_games = k.documents.join("My Games");
-    for root in [&k.roaming, &k.local, &k.local_low, &k.documents, &my_games, &k.saved_games, &k.program_data, &k.public_documents, &k.program_files, &k.program_files_x86, &k.start_menu, &k.common_start_menu] {
-        for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if !e.metadata().is_ok_and(|m| m.is_dir()) || ["microsoft", "packages", "temp", "windows", "common files", "windowsapps"].contains(&n.to_lowercase().as_str()) {
-                continue;
-            }
-            if c.named(&n) {
-                push(e.path(), "Folder with this game's name", lone);
-                continue;
-            }
-            if c.similar(&n) {
-                push(e.path(), "Folder with a similar name, please check", false);
-            }
-            if c.level >= 1 {
-                for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
-                    let short = norm(&f.file_name().to_string_lossy()).len() < 5;
-                    if c.named(&f.file_name().to_string_lossy()) && !short && f.metadata().is_ok_and(|m| m.is_dir()) {
-                        push(f.path(), "Folder with this game's name", lone);
-                    }
+    let roots = [&k.roaming, &k.local, &k.local_low, &k.documents, &my_games, &k.saved_games, &k.program_data, &k.public_documents, &k.program_files, &k.program_files_x86, &k.start_menu, &k.common_start_menu];
+    let dirs: Vec<std::fs::DirEntry> = roots.iter().flat_map(|r| std::fs::read_dir(r).into_iter().flatten().flatten()).collect();
+    let found = par(&dirs, |e| {
+        let mut o = vec![];
+        let n = e.file_name().to_string_lossy().into_owned();
+        if !e.metadata().is_ok_and(|m| m.is_dir()) || ["microsoft", "packages", "temp", "windows", "common files", "windowsapps"].contains(&n.to_lowercase().as_str()) {
+            return o;
+        }
+        if c.named(&n) {
+            o.push((e.path(), "Folder with this game's name", lone));
+            return o;
+        }
+        if c.similar(&n) {
+            o.push((e.path(), "Folder with a similar name, please check", false));
+        }
+        if c.level >= 1 {
+            for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                let short = norm(&f.file_name().to_string_lossy()).len() < 5;
+                if c.named(&f.file_name().to_string_lossy()) && !short && f.metadata().is_ok_and(|m| m.is_dir()) {
+                    o.push((f.path(), "Folder with this game's name", lone));
                 }
             }
         }
-    }
+        o
+    });
+    for (p, why, sure) in found.into_iter().flatten() { push(p, why, sure) }
     for (root, depth) in [(&k.desktop, 0), (&k.public_desktop, 0), (&k.start_menu, 2), (&k.common_start_menu, 2), (&k.roaming.join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar"), 0)] {
-        for p in shortcuts(root, depth) {
-            if shortcut_points_here(&p, c) {
+        let l = shortcuts(root, depth);
+        for (p, here) in l.iter().zip(par(&l, |p| shortcut_points_here(p, c))) {
+            let p = p.clone();
+            if here {
                 push(p, "Shortcut", true);
             }
         }

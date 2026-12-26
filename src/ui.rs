@@ -31,16 +31,16 @@ pub const BAD: Color32 = Color32::from_rgb(250, 124, 134);
 pub const GOOD: Color32 = Color32::from_rgb(98, 212, 160);
 
 pub enum Ev {
-    Scan(crate::library::Scan),
-    Icon(i64, Option<Pic>),
-    Banner(i64, Option<Pic>),
+    Scan(Result<(), String>),
+    Icon(i64, Option<(Arc<ColorImage>, Color32)>),
+    Banner(i64, Option<Arc<ColorImage>>),
     /// A new picture is on disk; true for an icon.
     Cover(i64, bool),
     CoversDone,
     Setups(Vec<Setup>),
     SetupSize(PathBuf, u64),
     SetupGone(String, Result<(), String>),
-    Art(&'static str, Option<Pic>),
+    Art(&'static str, Option<Arc<ColorImage>>),
     Saves(i64, Vec<Hit>),
     Size(i64, u64),
     LastBackup(i64, Option<String>),
@@ -249,22 +249,22 @@ impl Early {
             }));
         };
         let (s, g, x) = (set.clone(), games.clone(), db.extracted());
-        go(Box::new(move |send| send(Ev::Scan(crate::library::scan(&s, &g, &x)))));
+        go(Box::new(move |send| send(Ev::Scan(scan(&s, &g, &x)))));
         let page = [Page::Dashboard, Page::Extract, Page::Setups, Page::Settings].into_iter().find(|p| p.name() == place.page).unwrap_or(Page::Library);
         let mut art = vec![];
         if page == Page::Library { art.push("banner") }
         art.extend(crate::icons::first_art(page.backdrop()));
-        for n in art.clone() { go(Box::new(move |send| send(Ev::Art(n, crate::icons::art(n))))) }
+        for n in art.clone() { go(Box::new(move |send| send(Ev::Art(n, crate::icons::art(n).map(|p| ready(&p)))))) }
         let v: Vec<(i64, String)> = games.iter().filter(|g| g.installed && !g.hidden).map(|g| (g.id, g.exe.clone())).collect();
         let asked = v.iter().map(|x| x.0).collect();
         for part in v.chunks(v.len().div_ceil(2).max(1)).map(|c| c.to_vec()) {
-            go(Box::new(move |send| for (id, exe) in part { send(Ev::Icon(id, crate::icons::icon(id, &exe))) }));
+            go(Box::new(move |send| for (id, exe) in part { send(Ev::Icon(id, crate::icons::icon(id, &exe).map(|p| (ready(&p), tint(&p))))) }));
         }
         let stats = db.all_stats().unwrap_or_default();
         let last = |g: &Game| stats.get(&g.id).map_or(0, |s| s.last).max(g.last_played);
         let top = games.iter().filter(|g| page == Page::Library && g.installed && !g.hidden && last(g) > 0).max_by_key(|g| last(g)).map_or(0, |g| {
             let (id, a) = (g.id, g.app_id.clone());
-            go(Box::new(move |send| send(Ev::Banner(id, crate::icons::banner(id, &a)))));
+            go(Box::new(move |send| send(Ev::Banner(id, crate::icons::banner(id, &a).map(|p| ready(&p))))));
             id
         });
         Ok(Early { top, tx, rx, ctx, db, set, place, asked, art })
@@ -516,6 +516,15 @@ fn big_button(ui: &mut Ui, w: f32, h: f32, g: Glyph, name: &str, line: &str, col
     }
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
+/// Turned into what the graphics card wants, off the window's own thread.
+fn ready(p: &Pic) -> Arc<ColorImage> {
+    Arc::new(ColorImage::from_rgba_unmultiplied([p.w, p.h], &p.rgba))
+}
+/// Looks for games and writes the result down, all in the background.
+fn scan(s: &Settings, g: &[Game], x: &HashMap<String, String>) -> Result<(), String> {
+    let r = crate::library::scan(s, g, x);
+    Db::open()?.store_scan(&r.games)
+}
 /// The icon's own colour, used as light behind it.
 fn tint(p: &Pic) -> Color32 {
     let (mut s, mut n) = ([0f32; 3], 0.001f32);
@@ -633,7 +642,7 @@ impl App {
         let b = bg.clone();
         std::thread::spawn(move || {
             for (id, exe) in irx {
-                b.send(Ev::Icon(id, crate::icons::icon(id, &exe)));
+                b.send(Ev::Icon(id, crate::icons::icon(id, &exe).map(|p| (ready(&p), tint(&p)))));
             }
         });
         let pw = unprotect(&set.extract_pw).unwrap_or_default();
@@ -708,7 +717,7 @@ impl App {
         if !self.scanning {
             self.scanning = true;
             let (s, g, x) = (self.set.clone(), self.games.clone(), self.extracted.clone());
-            self.bg.run(move || Ev::Scan(crate::library::scan(&s, &g, &x)));
+            self.bg.run(move || Ev::Scan(scan(&s, &g, &x)));
         }
     }
     fn find_setups(&self) {
@@ -733,7 +742,7 @@ impl App {
             return t.clone();
         }
         self.art.insert(n, None);
-        self.bg.run(move || Ev::Art(n, crate::icons::art(n)));
+        self.bg.run(move || Ev::Art(n, crate::icons::art(n).map(|p| ready(&p))));
         None
     }
     /// The sleepy robot for empty lists.
@@ -846,7 +855,7 @@ impl App {
         if self.banner.0 != id {
             self.banner = (id, None);
             if let Some(a) = self.game(id).map(|g| g.app_id.clone()) {
-                self.bg.run(move || Ev::Banner(id, crate::icons::banner(id, &a)));
+                self.bg.run(move || Ev::Banner(id, crate::icons::banner(id, &a).map(|p| ready(&p))));
             }
         }
     }
@@ -872,8 +881,8 @@ impl App {
         }
     }
 
-    fn texture(&self, n: String, p: Pic) -> TextureHandle {
-        self.bg.ctx.load_texture(n, ColorImage::from_rgba_unmultiplied([p.w, p.h], &p.rgba), TextureOptions::LINEAR)
+    fn texture(&self, n: String, p: Arc<ColorImage>) -> TextureHandle {
+        self.bg.ctx.load_texture(n, p, TextureOptions::LINEAR)
     }
 
     fn events(&mut self) {
@@ -882,7 +891,7 @@ impl App {
                 Ev::Scan(s) => {
                     mark("scan arrived");
                     self.scanning = false;
-                    if let Err(e) = self.db.store_scan(&s.games) {
+                    if let Err(e) = s {
                         self.say(e, BAD);
                     }
                     self.reload();
@@ -894,8 +903,8 @@ impl App {
                 Ev::CoversDone => self.filling = false,
                 Ev::Icon(id, p) => {
                     mark("icon");
-                    self.tints.insert(id, p.as_ref().map_or(ACCENT, tint));
-                    let t = p.map(|p| self.texture(format!("i{id}"), p));
+                    self.tints.insert(id, p.as_ref().map_or(ACCENT, |p| p.1));
+                    let t = p.map(|p| self.texture(format!("i{id}"), p.0));
                     self.icons.insert(id, t);
                 }
                 Ev::Banner(id, p) if self.banner.0 == id => self.banner.1 = p.map(|p| self.texture("banner".into(), p)),
@@ -2245,6 +2254,7 @@ impl eframe::App for App {
             self.search_open = false;
         }
         self.remember(&ctx, close);
+        mark("pass done");
         if let Some(v) = self.updated.clone() {
             let busy = self.ex.running.is_some() || self.wiz.is_some();
             Area::new(Id::unique("update")).anchor(Align2::RIGHT_BOTTOM, [-24.0, -20.0]).order(Order::Foreground).show(&ctx, |ui| {

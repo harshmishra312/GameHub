@@ -329,7 +329,43 @@ pub fn is_link(m: &std::fs::Metadata) -> bool {
 }
 
 /// Size and file count. Only called when the user opens something that needs it.
+/// Runs `f` over a list on a few threads at once; the answers keep the list's order.
+pub fn par<T: Sync, R: Send>(v: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let n = std::thread::available_parallelism().map_or(2, |n| n.get()).min(6).min(v.len());
+    if n < 2 { return v.iter().map(f).collect() }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut r: Vec<(usize, R)> = std::thread::scope(|s| {
+        let t: Vec<_> = (0..n).map(|_| s.spawn(|| {
+            let mut o = vec![];
+            while let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) && let Some(x) = v.get(i) { o.push((i, f(x))) }
+            o
+        })).collect();
+        t.into_iter().flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    r.sort_by_key(|x| x.0);
+    r.into_iter().map(|x| x.1).collect()
+}
+
+/// Bytes and files. The folders on the first two levels are shared out over a few threads.
 pub fn dir_size(p: &Path) -> (u64, u64) {
+    let Ok(m) = std::fs::symlink_metadata(p) else { return (0, 0) };
+    if !m.is_dir() || is_link(&m) { return size_below(p) }
+    let (mut t, mut dirs) = ((0, 0), vec![p.to_path_buf()]);
+    for _ in 0..2 {
+        let mut next = vec![];
+        for e in dirs.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten()) {
+            match e.metadata() {
+                Ok(m) if is_link(&m) => {}
+                Ok(m) if m.is_dir() => next.push(e.path()),
+                Ok(m) => { t.0 += m.len(); t.1 += 1 }
+                Err(_) => {}
+            }
+        }
+        dirs = next;
+    }
+    par(&dirs, |d| size_below(d)).into_iter().fold(t, |a, b| (a.0 + b.0, a.1 + b.1))
+}
+fn size_below(p: &Path) -> (u64, u64) {
     let Ok(m) = std::fs::symlink_metadata(p) else { return (0, 0) };
     if is_link(&m) {
         return (0, 0);

@@ -75,6 +75,11 @@ fn json(host: &str, path: &str) -> Result<Value, String> {
 /// The name without what only describes the edition or the download.
 fn plain(s: &str) -> String {
     let s = s.replace(['™', '®', '©'], "");
+    // "Dying Light 2 Stay Human: Reloaded Edition" is still Dying Light 2 Stay Human.
+    let s = match s.rsplit_once(':') {
+        Some((a, b)) if !a.trim().is_empty() && b.trim_end().to_lowercase().ends_with(" edition") && b.split_whitespace().count() <= 3 => a.to_string(),
+        _ => s,
+    };
     let mut w: Vec<&str> = s.split_whitespace().collect();
     if let Some(i) = w.iter().position(|x| x.to_lowercase().contains("repack")) { w.truncate(i.max(1)) }
     while w.len() > 1 && matches!(w[w.len() - 1].trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str(), "" | "edition" | "definitive" | "deluxe" | "complete" | "anniversary" | "special" | "goty" | "playtest" | "demo") { w.pop(); }
@@ -90,6 +95,10 @@ fn names(g: &Game) -> Vec<String> {
         let (a, b) = (norm(&x), norm(&g.name));
         if a.len() > 4 && b.starts_with(&a) { v.push(x) }
     }
+    // So does the folder's name when it starts with the same word.
+    let folder = clean_name(&std::path::Path::new(&g.install_dir).file_name().unwrap_or_default().to_string_lossy());
+    let first = |s: &str| norm(s.split_whitespace().next().unwrap_or(""));
+    if first(&folder).len() > 2 && first(&folder) == first(&g.name) { v.push(folder) }
     let mut seen = std::collections::HashSet::new();
     v.retain(|x| norm(x).len() > 1 && seen.insert(norm(x)));
     v
@@ -108,7 +117,12 @@ fn steam_id(g: &Game) -> Result<Option<u64>, String> {
         let v = json("store.steampowered.com", &format!("/api/storesearch/?term={}&cc=us&l=en", enc(&n)))?;
         if let Some(i) = match_name(&v, &n) { return Ok(Some(i)) }
     }
-    Ok(None)
+    // The save list knows some games by their program, with their Steam number.
+    Ok(crate::saves::entries_for(g).first().and_then(|e| e.steam.parse().ok()).filter(|n| *n > 0))
+}
+
+fn is_game(v: &Value) -> bool {
+    v["response"]["store_items"][0]["type"] == 0
 }
 
 struct Assets { wide: Vec<String>, tall: Option<String> }
@@ -117,13 +131,16 @@ fn assets(v: &Value) -> Option<Assets> {
     let a = &v["response"]["store_items"][0]["assets"];
     let f = a["asset_url_format"].as_str()?;
     let at = |k: &str| a[k].as_str().filter(|x| !x.is_empty() && !x.contains("..")).map(|x| format!("/store_item_assets/{}", f.replace("${FILENAME}", x)));
-    Some(Assets { wide: ["library_hero", "raw_page_background", "main_capsule", "header"].iter().filter_map(|k| at(k)).collect(), tall: at("library_capsule") })
+    Some(Assets { wide: ["library_hero", "main_capsule", "header", "raw_page_background"].iter().filter_map(|k| at(k)).collect(), tall: at("library_capsule") })
 }
 
 fn from_steam(g: &Game) -> Result<Option<(Option<Vec<u8>>, Option<String>)>, String> {
     let Some(id) = steam_id(g)? else { return Ok(None) };
     let q = format!("{{\"ids\":[{{\"appid\":{id}}}],\"context\":{{\"language\":\"english\",\"country_code\":\"US\"}},\"data_request\":{{\"include_assets\":true}}}}");
-    let Some(a) = assets(&json("api.steampowered.com", &format!("/IStoreBrowseService/GetItems/v1/?input_json={}", enc(&q)))?) else { return Ok(None) };
+    let v = json("api.steampowered.com", &format!("/IStoreBrowseService/GetItems/v1/?input_json={}", enc(&q)))?;
+    // Found by name only: it has to be a game, not an album or an add-on that shares the name.
+    if g.app_id.is_empty() && !is_game(&v) { return Ok(None) }
+    let Some(a) = assets(&v) else { return Ok(None) };
     for p in &a.wide {
         let (c, b) = http_get("shared.akamai.steamstatic.com", p, None, 12 << 20)?;
         if c == 200 && picture(&b, 400) { return Ok(Some((Some(b), a.tall))) }
@@ -218,7 +235,12 @@ pub fn fill(games: &[Game], store: bool, draw: bool, got: impl Fn(i64, bool)) {
         let _ = std::fs::write(&count, format!("{today} {n}"));
         match drawn(g) {
             Ok(b) => if put(wide_file(g.id), &b).is_some() { set_note(g.id, "drawn"); got(g.id, false) },
-            Err(e) => { diary(&format!("artwork: {e}")); return }
+            Err(e) => {
+                // Refused: leave the service alone until tomorrow.
+                if e.contains("code 4") { let _ = std::fs::write(&count, format!("{today} {DRAWN_PER_DAY}")); }
+                diary(&format!("artwork: {e}"));
+                return;
+            }
         }
     }
 }
@@ -234,6 +256,8 @@ mod tests {
         assert_eq!(match_name(&v, "Battlefield"), None);
         assert_eq!(match_name(&v, "Subnautica Below Zero REPACK-KaOs"), Some(4));
         assert_eq!(plain("Skyrim - Anniversary Edition"), "Skyrim");
+        assert_eq!(plain("Dying Light 2 Stay Human: Reloaded Edition"), "Dying Light 2 Stay Human");
+        assert_eq!(plain("Sam & Max: The Devil's Playhouse"), "Sam & Max: The Devil's Playhouse");
         assert_eq!(enc("a b/ü"), "a%20b%2F%C3%BC");
     }
     #[test]
@@ -243,6 +267,8 @@ mod tests {
         assert_eq!(a.wide, ["/store_item_assets/steam/apps/7/ab/library_hero.jpg?t=1", "/store_item_assets/steam/apps/7/header.jpg?t=1"]);
         assert!(a.tall.unwrap().contains("/c.jpg"));
         assert!(assets(&json!({"response": {}})).is_none());
+        assert!(is_game(&json!({"response": {"store_items": [{"type": 0}]}})));
+        assert!(!is_game(&json!({"response": {"store_items": [{"type": 11}]}})) && !is_game(&json!({"response": {}})));
     }
     #[test]
     fn posters_become_round_squares() {

@@ -22,7 +22,8 @@ pub struct Settings {
     pub motion: bool,
     /// Get missing pictures from the stores.
     pub fetch_art: bool,
-    /// Have a free service draw what no store has.
+    /// Have a free service draw what no store has. Its first name was on by default in 0.6.0.
+    #[serde(rename = "draw_missing_art")]
     pub draw_art: bool,
 }
 
@@ -65,7 +66,7 @@ impl Default for Settings {
         Settings {
             game_dirs: vec![], setup_dirs: vec![], backup_dir: String::new(), extract_dest: String::new(),
             extract_pw: String::new(), extract_name_from_folder: false, extract_open_done: true,
-            reg_backup: true, to_recycle: true, scan_level: 1, steam_key: String::new(), motion: true, fetch_art: true, draw_art: true,
+            reg_backup: true, to_recycle: true, scan_level: 1, steam_key: String::new(), motion: true, fetch_art: true, draw_art: false,
         }
     }
 }

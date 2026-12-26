@@ -355,24 +355,30 @@ pub fn find(g: &Game) -> Vec<Hit> {
     let mut names = vec![norm(&g.name), norm(&clean_name(&Path::new(&g.install_dir).file_name().unwrap_or_default().to_string_lossy()))];
     names.push(norm(&Path::new(&g.exe).file_stem().unwrap_or_default().to_string_lossy()));
     names.retain(|n| n.chars().count() >= 4 && !["game", "launcher", "start", "play", "client", "win64", "shipping", "player", "main", "engine", "application"].contains(&n.as_str()));
-    for root in [&k.documents, &k.documents.join("My Games"), &k.saved_games, &k.roaming, &k.local, &k.local_low, &k.public_documents, &k.program_data] {
-        for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
-            if !e.metadata().is_ok_and(|m| m.is_dir() && !is_link(&m)) {
-                continue;
-            }
-            let n = norm(&e.file_name().to_string_lossy());
-            if names.contains(&n) {
-                add(&mut v, vec![e.path()], None, "Folder with this game's name", g);
-            } else if !["microsoft", "packages", "temp", "programs"].contains(&n.as_str()) {
-                for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
-                    let fnm = norm(&f.file_name().to_string_lossy());
-                    // Short names one level down are too often something else ("Composer\\repo").
-                    if fnm.len() >= 5 && names.contains(&fnm) && f.metadata().is_ok_and(|m| m.is_dir() && !is_link(&m)) {
-                        add(&mut v, vec![f.path()], None, "Folder with this game's name", g);
-                    }
+    let my_games = k.documents.join("My Games");
+    let roots = [&k.documents, &my_games, &k.saved_games, &k.roaming, &k.local, &k.local_low, &k.public_documents, &k.program_data];
+    let dirs: Vec<std::fs::DirEntry> = roots.iter().flat_map(|r| std::fs::read_dir(r).into_iter().flatten().flatten()).collect();
+    let found = par(&dirs, |e| {
+        let mut o = vec![];
+        if !e.metadata().is_ok_and(|m| m.is_dir() && !is_link(&m)) {
+            return o;
+        }
+        let n = norm(&e.file_name().to_string_lossy());
+        if names.contains(&n) {
+            o.push(e.path());
+        } else if !["microsoft", "packages", "temp", "programs"].contains(&n.as_str()) {
+            for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                let fnm = norm(&f.file_name().to_string_lossy());
+                // Short names one level down are too often something else ("Composer\\repo").
+                if fnm.len() >= 5 && names.contains(&fnm) && f.metadata().is_ok_and(|m| m.is_dir() && !is_link(&m)) {
+                    o.push(f.path());
                 }
             }
         }
+        o
+    });
+    for p in found.into_iter().flatten() {
+        add(&mut v, vec![p], None, "Folder with this game's name", g);
     }
     // Save folders inside the game's own folder.
     for b in bases(g) {
