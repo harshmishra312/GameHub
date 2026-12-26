@@ -72,6 +72,21 @@ pub fn blend(p: &Painter, r: Rect, a: Color32, b: Color32, up: bool) {
     p.add(Shape::mesh(m));
 }
 
+/// Darkens the picture behind the menu's names, fading out to the right and below.
+pub fn menu_shade(p: &Painter, at: Pos2, c: Color32) {
+    let mut m = Mesh::default();
+    for (y, on) in [(0.0, true), (290.0, true), (400.0, false)] {
+        for (x, side) in [(0.0, true), (150.0, true), (270.0, false)] {
+            m.colored_vertex(at + vec2(x, y), if on && side { c } else { Color32::TRANSPARENT });
+        }
+    }
+    for i in [0u32, 1, 3, 4] {
+        m.add_triangle(i, i + 1, i + 4);
+        m.add_triangle(i, i + 4, i + 3);
+    }
+    p.add(m);
+}
+
 /// A number card with its own neon edge.
 pub fn neon_tile(ui: &mut Ui, col: Color32, big: &str, small: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::hover());

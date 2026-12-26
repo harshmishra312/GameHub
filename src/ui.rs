@@ -2178,6 +2178,7 @@ impl eframe::App for App {
             p.image(i.id(), full, uv, Color32::from_gray(150));
             // The top fades into the title bar's colour, so no edge shows.
             fx::blend(&p, Rect::from_min_size(full.min, vec2(full.width(), 90.0)), Color32::TRANSPARENT, BG, true);
+            fx::menu_shade(&p, full.min, BG.gamma_multiply(0.78));
         }
         fx::lamps(&p, full, t, dash);
         if dash && pic.is_none() { fx::road(&p, full, t) }

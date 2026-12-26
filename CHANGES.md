@@ -1,4 +1,5 @@
 **New in 0.6**
+- New icon, and new backgrounds for Extract & Merge, Game Setups and Settings.
 - GameHub remembers your sorting, your filter, and the page and scroll position you left it on.
 - The search box shows your last five searches.
 - Missing game pictures and blurry icons are fetched from Steam and Microsoft. You can switch this off in Settings, or also let a free AI service draw what the stores don't have.
