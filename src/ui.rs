@@ -105,6 +105,7 @@ enum Sort {
 }
 
 struct View {
+    days: Vec<(i64, i64)>,
     sessions: Vec<(Session, Vec<(String, Option<f64>)>)>,
     stats: Stats,
     saves: Option<Vec<(bool, Hit)>>,
@@ -170,10 +171,15 @@ struct App {
     toast: Option<(String, Color32, f64)>,
     /// An installed update, used from the next start.
     updated: Option<String>,
-    autostart: bool,
+    autostart: (bool, bool),
     key_box: String,
     db_busy: bool,
     focused: bool,
+    /// Pages before this one, for the back button.
+    hist: Vec<Page>,
+    shown: Page,
+    want_back: bool,
+    fresh: HashMap<String, i64>,
 }
 
 pub fn run() {
@@ -314,6 +320,28 @@ fn shade(p: &Painter, r: Rect, a: Color32, b: Color32) {
     m.add_triangle(0, 2, 3);
     p.add(Shape::mesh(m));
 }
+/// The round arrow at the top left of every page.
+pub fn back_button(ui: &mut Ui, on: bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), if on { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, on, "Back"));
+    let hot = on && (resp.hovered() || resp.has_focus());
+    let c = r.center();
+    ui.painter().circle(c, 15.0, if hot { HOVER } else { CARD.gamma_multiply(if on { 0.8 } else { 0.3 }) }, Stroke::new(1.0, if hot { ACCENT } else { LINE }));
+    ui.painter().add(Shape::line(vec![c + vec2(2.5, -5.5), c + vec2(-3.0, 0.0), c + vec2(2.5, 5.5)], Stroke::new(2.0, if on { TEXT } else { LINE })));
+    if on { resp.on_hover_text("Back").on_hover_cursor(CursorIcon::PointingHand).clicked() } else { false }
+}
+/// The play corner of a tile: fills the tile's own rounded corner completely.
+fn corner_play(ui: &mut Ui, tile: Rect, id: Id, near: f32) -> bool {
+    let r = Rect::from_min_size(tile.min, vec2(46.0, 42.0));
+    let resp = ui.interact(r, id, Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Play"));
+    let h = ui.ctx().animate_bool(id, resp.hovered() || resp.has_focus());
+    let fill = HOVER.lerp_to_gamma(WARM, (0.25 * near + h).min(1.0));
+    ui.painter().rect_filled(r, CornerRadius { nw: 16, ne: 0, sw: 0, se: 20 }, fill);
+    let c = r.center() + vec2(-1.0, -1.0);
+    ui.painter().add(Shape::convex_polygon(vec![c + vec2(-5.0, -7.0), c + vec2(7.5, 0.0), c + vec2(-5.0, 7.0)], WARM.lerp_to_gamma(Color32::from_rgb(48, 26, 8), h), Stroke::NONE));
+    resp.on_hover_text("Play").on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
 /// The one warm button, so it is always clear where to click to play.
 fn play_button(ui: &mut Ui) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(116.0, 40.0), Sense::click());
@@ -450,7 +478,7 @@ impl App {
             db: Db::open()?, games: vec![], stats: HashMap::new(), page: Page::Library, rx, icon_tx, icons: HashMap::new(), tints: HashMap::new(), blended: false, banner: (0, None),
             search: String::new(), show: String::new(), sort: Sort::Name, setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, week: vec![], art: HashMap::new(), scanning: false, view: None, dash: None,
             ex: Extract { source: String::new(), chosen: false, remember: !pw.is_empty(), pw, running: None, log: vec![], progress: None, end: None },
-            wiz: None, toast: None, updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, bg, set,
+            wiz: None, toast: None, updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), bg, set,
         };
         a.reload();
         // One look when the window opens. After that only the Refresh button looks again.
@@ -485,6 +513,7 @@ impl App {
         self.stats = self.db.all_stats().unwrap_or_default();
         self.week = self.db.per_day(7).unwrap_or_default();
         self.extracted = self.db.extracted();
+        self.fresh = self.db.extracted_at();
         self.dash = None;
     }
     fn say(&mut self, t: impl Into<String>, c: Color32) {
@@ -552,6 +581,39 @@ impl App {
         self.load_view(id);
         self.want_banner(id);
     }
+    /// Page title with the way back in front of it.
+    fn title(&mut self, ui: &mut Ui, t: &str) {
+        ui.horizontal(|ui| {
+            self.back_here(ui);
+            ui.label(bold(t, 24.0));
+        });
+    }
+    fn back_here(&mut self, ui: &mut Ui) {
+        let on = self.hist.iter().any(|p| self.still_there(*p));
+        if back_button(ui, on) { self.want_back = true; ui.ctx().request_repaint(); }
+    }
+    fn still_there(&self, p: Page) -> bool {
+        match p {
+            Page::Game(id) => self.game(id).is_some_and(|g| g.installed),
+            Page::Uninstall => false,
+            _ => p != self.page,
+        }
+    }
+    fn go_back(&mut self) {
+        if let (Page::Uninstall, Some(w)) = (self.page, &mut self.wiz) {
+            if w.back(&self.bg) { return }
+            self.wiz = None;
+        }
+        while let Some(p) = self.hist.pop() {
+            if self.still_there(p) {
+                if let Page::Game(id) = p { self.open(id) } else { self.page = p }
+                self.shown = self.page;
+                return;
+            }
+        }
+        if matches!(self.page, Page::Uninstall | Page::Game(_)) { self.page = Page::Library }
+        self.shown = self.page;
+    }
     fn want_banner(&mut self, id: i64) {
         if self.banner.0 != id {
             self.banner = (id, None);
@@ -563,6 +625,7 @@ impl App {
     fn load_view(&mut self, id: i64) {
         let s = self.db.sessions(id, 50).unwrap_or_default();
         self.view = Some(View {
+            days: self.db.days(30, id).unwrap_or_default(),
             sessions: s.into_iter().map(|x| { let m = self.db.session_mates(x.id).unwrap_or_default(); (x, m) }).collect(),
             stats: self.db.stats(id).unwrap_or_default(), saves: None, looking: false, size: None, add_to: None, mate: String::new(), mins: String::new(),
         });
@@ -653,6 +716,7 @@ impl App {
                         if let Ok(p) = &r {
                             let _ = self.db.add_extracted(self.ex.source.trim(), &p.to_string_lossy());
                             self.extracted = self.db.extracted();
+                            self.fresh = self.db.extracted_at();
                             self.ex.chosen = true;
                             if self.set.extract_open_done {
                                 let _ = shell_open(&p.to_string_lossy(), "", "");
@@ -778,8 +842,10 @@ impl App {
             p.rect_filled(Rect::from_min_max(r.min, pos2(r.left() + 20.0, r.bottom())), CornerRadius { nw: 20, sw: 20, ne: 0, se: 0 }, ink);
         }
         if own.is_none() {
+            // The room picture steps back, so the game's icon is what you see.
+            ui.painter().rect_filled(r, 20.0, Color32::from_rgba_unmultiplied(8, 10, 24, 178));
             glow(&p, pos2(r.right() - 190.0, r.center().y), 200.0, col.gamma_multiply(0.42));
-            self.paint_icon(ui, Rect::from_center_size(pos2(r.right() - 190.0, r.center().y), Vec2::splat(h * 0.58)), g);
+            self.paint_icon(ui, Rect::from_center_size(pos2(r.right() - 190.0, r.center().y), Vec2::splat(h * 0.64)), g);
         }
         ui.painter().rect_stroke(r, 20.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
         let play;
@@ -800,6 +866,7 @@ impl App {
 
     fn library(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
+            self.back_here(ui);
             ui.label(bold("Library", 24.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add_enabled(!self.scanning, Button::new("Refresh")).on_hover_text("Looks for new and removed games once").clicked() {
@@ -866,6 +933,7 @@ impl App {
                 ui.add_space(6.0);
             }
         }
+        if q.is_empty() && self.show.is_empty() { self.fresh_row(ui) }
         let gap = 18.0;
         let w = ui.available_width() - 14.0;
         let cols = ((w + gap) / (164.0 + gap)).floor().max(1.0) as usize;
@@ -903,7 +971,9 @@ impl App {
                         let p = self.played(g);
                         let st = self.stats.get(&g.id).and_then(|s| s.avg_launch).map(|m| format!("  ·  starts in {}", fmt_ms(m))).unwrap_or_default();
                         line(163.0, if p > 0 { format!("{}{st}", fmt_dur(p)) } else { "Not played yet".into() }, FontId::proportional(12.5), if p > 0 { WARM } else { DIM });
-                        if resp.clicked() && !scrolling {
+                        if corner_play(ui, rect, resp.id.with("play"), hot) {
+                            if !scrolling { self.play(g) }
+                        } else if resp.clicked() && !scrolling {
                             go = Some(g.id);
                         }
                     }
@@ -915,11 +985,60 @@ impl App {
         }
     }
 
+    /// Games that came out of Extract & Merge in the last day.
+    fn fresh_row(&mut self, ui: &mut Ui) {
+        let t = now();
+        let mut v: Vec<(i64, Game)> = self.fresh.iter().filter(|(_, at)| t - **at < 86400).filter_map(|(d, at)| {
+            self.games.iter().find(|g| g.installed && !g.hidden && (is_inside(&g.key, d) || is_inside(d, &g.key))).map(|g| (*at, g.clone()))
+        }).collect();
+        v.sort_by_key(|x| -x.0);
+        v.dedup_by_key(|x| x.1.id);
+        if v.is_empty() { return }
+        fx::heading(ui, fx::CYAN, "Freshly installed");
+        let w = ui.available_width() - 14.0;
+        let n = ((w + 14.0) / 274.0).floor().max(1.0) as usize;
+        let cw = ((w - 14.0 * (n as f32 - 1.0)) / n as f32).min(420.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            for (at, g) in v.into_iter().take(n) {
+                let (r, resp) = ui.allocate_exact_size(vec2(cw, 84.0), Sense::click());
+                let resp = resp.on_hover_text(&g.name).on_hover_cursor(CursorIcon::PointingHand);
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &g.name));
+                let hot = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
+                let col = self.tints.get(&g.id).copied().unwrap_or(ACCENT);
+                ui.painter().rect_filled(r, 16.0, PANEL.lerp_to_gamma(CARD, hot));
+                let p = ui.painter().with_clip_rect(r.shrink(1.0).intersect(ui.clip_rect()));
+                glow(&p, pos2(r.left() + 84.0, r.center().y), 90.0, col.gamma_multiply(0.3 + 0.2 * hot));
+                ui.painter().rect_stroke(r, 16.0, Stroke::new(1.2, fx::CYAN.gamma_multiply(0.45 + 0.4 * hot)), StrokeKind::Inside);
+                self.paint_icon(ui, Rect::from_center_size(pos2(r.left() + 84.0, r.center().y), Vec2::splat(56.0)), &g);
+                let line = |y: f32, t: String, f: FontId, c: Color32| {
+                    let mut j = text::LayoutJob::simple_singleline(t, f, c);
+                    j.wrap = text::TextWrapping::truncate_at_width(cw - 142.0);
+                    let gl = ui.painter().layout_job(j);
+                    ui.painter().galley(pos2(r.left() + 126.0, r.top() + y), gl, c);
+                };
+                line(21.0, g.name.clone(), FontId::new(16.0, FontFamily::Name("bold".into())), TEXT);
+                let ago = match (t - at) / 60 { m if m < 1 => "just now".into(), m if m < 60 => format!("{m} min ago"), m => format!("{} h ago", m / 60) };
+                line(45.0, format!("Installed {ago}"), FontId::proportional(13.0), fx::CYAN);
+                if corner_play(ui, r, resp.id.with("play"), hot) { self.play(&g) } else if resp.clicked() { self.open(g.id) }
+            }
+        });
+        ui.add_space(6.0);
+        fx::heading(ui, ACCENT, match self.sort { Sort::Name => "All games by name", Sort::Recent => "Last played", Sort::Played => "Most played" });
+    }
+
     fn game_page(&mut self, ui: &mut Ui, id: i64) {
         let Some(g) = self.game(id).cloned() else { self.page = Page::Library; return };
-        if ui.button("‹  Library").clicked() {
-            self.page = Page::Library;
-        }
+        if !g.installed { self.page = Page::Library; return }
+        let mut act = 0;
+        ui.horizontal(|ui| {
+            self.back_here(ui);
+            ui.add_space(4.0);
+            if ui.button("Back up saves").clicked() { act = 2 }
+            if ui.button("Open folder").clicked() { act = 3 }
+            if ui.button(if g.hidden { "Show in library" } else { "Hide from library" }).clicked() { act = 4 }
+            if ui.button(RichText::new("Uninstall…").color(BAD)).clicked() { act = 5 }
+        });
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             fx::auto_scroll(ui);
             ui.set_width(ui.available_width() - 14.0);
@@ -929,13 +1048,6 @@ impl App {
             if self.hero(ui, &g, 196.0, &format!("{}{}", if g.studio.len() > 1 { format!("{}  ·  ", g.studio) } else { String::new() }, if src == "EXE" { "runs from its EXE".into() } else { format!("runs from {src}") }), &line).0 {
                 self.play(&g);
             }
-            let mut act = 0;
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Back up saves").clicked() { act = 2 }
-                if ui.button("Open folder").clicked() { act = 3 }
-                if ui.button(if g.hidden { "Show in library" } else { "Hide from library" }).clicked() { act = 4 }
-                if ui.button(RichText::new("Uninstall…").color(BAD)).clicked() { act = 5 }
-            });
             match act {
                 2 => self.find_saves(id),
                 3 => { let _ = shell_open(&g.install_dir, "", ""); }
@@ -945,86 +1057,115 @@ impl App {
             }
             let Some(mut v) = self.view.take() else { return };
             self.save_box(ui, &g, &mut v);
-            ui.columns(4, |c| {
-                let steam = g.steam_minutes * 60 > v.stats.secs;
-                tile(&mut c[0], &fmt_dur(self.played(&g)), &if steam { format!("played, by {}'s count", g.source) } else { "played".into() });
-                tile(&mut c[1], &v.stats.sessions.to_string(), "sessions recorded here");
-                tile(&mut c[2], &v.stats.avg_launch.map(fmt_ms).unwrap_or("–".into()), "average start time");
-                let l = self.last(&g);
-                tile(&mut c[3], &if l > 0 { fmt_date(l) } else { "–".into() }, "last played");
-            });
-            card(ui, |ui| {
-                ui.label(bold("Sessions", 17.0));
-                if v.sessions.is_empty() {
-                    ui.label(dim("Nothing recorded yet."));
+            // What happened on the left, facts on the right. Narrow windows put them below each other.
+            let w = ui.available_width();
+            let side = 330.0;
+            if w > 760.0 {
+                ui.horizontal_top(|ui| {
+                    let gap = ui.spacing().item_spacing.x;
+                    ui.allocate_ui_with_layout(vec2(w - side - gap, 0.0), Layout::top_down(Align::Min), |ui| self.sessions_card(ui, id, &mut v));
+                    ui.allocate_ui_with_layout(vec2(side, 0.0), Layout::top_down(Align::Min), |ui| self.facts(ui, &g, &v));
+                });
+            } else {
+                self.facts(ui, &g, &v);
+                self.sessions_card(ui, id, &mut v);
+            }
+            self.view = Some(v);
+        });
+    }
+
+    fn sessions_card(&mut self, ui: &mut Ui, id: i64, v: &mut View) {
+        card(ui, |ui| {
+            if v.sessions.is_empty() {
+                ui.label(bold("No sessions yet", 17.0));
+                self.robot(ui, 190.0);
+                return;
+            }
+            ui.label(bold("Last 30 days", 17.0));
+            day_chart(ui, &v.days);
+            ui.add_space(4.0);
+            ui.label(bold("Sessions", 17.0));
+            let mut again = false;
+            for (s, m) in &v.sessions {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let w = (ui.available_width() - 90.0) / 100.0;
+                    cell(ui, w * 33.0, fmt_datetime(s.start));
+                    cell(ui, w * 15.0, RichText::new(fmt_dur(s.secs)).color(WARM)).on_hover_text("From starting the game to closing it");
+                    let away = s.front.map(|f| (s.secs - f).max(0));
+                    cell(ui, w * 27.0, dim(match away { Some(a) if a >= 60 => format!("{} in background", fmt_dur(a)), Some(_) => "in front all along".into(), None => String::new() })).on_hover_text("Time spent in another window while the game was still running");
+                    cell(ui, w * 21.0, dim(s.launch_ms.map(|x| format!("started in {}", fmt_ms(x))).unwrap_or_default()));
+                    if ui.small_button("+ friend").clicked() {
+                        v.add_to = if v.add_to == Some(s.id) { None } else { Some(s.id) };
+                        v.mins = (s.secs / 60).to_string();
+                    }
+                });
+                let with: Vec<String> = m.iter().map(|(n, t)| match t { Some(t) if *t >= 1.0 => format!("{n} ({})", fmt_dur((*t * 60.0) as i64)), _ => n.clone() }).collect();
+                if !with.is_empty() {
+                    ui.label(RichText::new(format!("with {}", with.join(", "))).color(fx::PINK));
                 }
-                let mut again = false;
-                for (s, m) in &v.sessions {
-                    ui.horizontal_wrapped(|ui| {
-                        cell(ui, 150.0, fmt_datetime(s.start));
-                        cell(ui, 90.0, RichText::new(fmt_dur(s.secs)).color(WARM)).on_hover_text("From starting the game to closing it");
-                        let away = s.front.map(|f| (s.secs - f).max(0));
-                        cell(ui, 160.0, dim(match away { Some(a) if a >= 60 => format!("{} in background", fmt_dur(a)), Some(_) => "in front all along".into(), None => String::new() })).on_hover_text("Time spent in another window while the game was still running");
-                        cell(ui, 140.0, dim(s.launch_ms.map(|x| format!("started in {}", fmt_ms(x))).unwrap_or("start time unknown".into())));
-                        let with: Vec<String> = m.iter().map(|(n, t)| match t { Some(t) if *t >= 1.0 => format!("{n} ({})", fmt_dur((*t * 60.0) as i64)), _ => n.clone() }).collect();
-                        if !with.is_empty() {
-                            ui.label(format!("with {}", with.join(", ")));
-                        }
-                        if ui.small_button("+ friend").clicked() {
-                            v.add_to = if v.add_to == Some(s.id) { None } else { Some(s.id) };
-                            v.mins = (s.secs / 60).to_string();
+                if v.add_to == Some(s.id) {
+                    ui.horizontal(|ui| {
+                        ui.label("Friend");
+                        field(ui, TextEdit::singleline(&mut v.mate).desired_width(160.0));
+                        ui.label("Minutes together");
+                        field(ui, TextEdit::singleline(&mut v.mins).desired_width(60.0));
+                        let ok = !v.mate.trim().is_empty() && v.mins.trim().parse::<f64>().is_ok_and(|m| (0.0..100_000.0).contains(&m));
+                        if primary(ui, ok, "Add") {
+                            let _ = self.db.set_mate(s.id, v.mate.trim(), v.mins.trim().parse().unwrap_or(0.0));
+                            again = true;
                         }
                     });
-                    if v.add_to == Some(s.id) {
-                        ui.horizontal(|ui| {
-                            ui.label("Friend");
-                            field(ui, TextEdit::singleline(&mut v.mate).desired_width(160.0));
-                            ui.label("Minutes together");
-                            field(ui, TextEdit::singleline(&mut v.mins).desired_width(60.0));
-                            let ok = !v.mate.trim().is_empty() && v.mins.trim().parse::<f64>().is_ok_and(|m| (0.0..100_000.0).contains(&m));
-                            if primary(ui, ok, "Add") {
-                                let _ = self.db.set_mate(s.id, v.mate.trim(), v.mins.trim().parse().unwrap_or(0.0));
-                                again = true;
-                            }
-                        });
-                        for n in self.db.known_mates().unwrap_or_default().chunks(8).take(1) {
-                            ui.horizontal_wrapped(|ui| for n in n { if ui.small_button(n).clicked() { v.mate = n.clone(); } });
-                        }
+                    for n in self.db.known_mates().unwrap_or_default().chunks(8).take(1) {
+                        ui.horizontal_wrapped(|ui| for n in n { if ui.small_button(n).clicked() { v.mate = n.clone(); } });
                     }
                 }
-                if again {
-                    let (saves, size) = (v.saves.take(), v.size);
-                    self.load_view(id);
-                    v = self.view.take().unwrap();
-                    v.saves = saves;
-                    v.size = size;
-                }
-            });
-            card(ui, |ui| {
-                ui.label(bold("Folders", 17.0));
-                let none = |s: &str, d: &str| if s.is_empty() { d.to_string() } else { s.to_string() };
-                Grid::new("f").num_columns(3).spacing([16.0, 8.0]).show(ui, |ui| {
-                    ui.label(dim("Game"));
-                    ui.label(&g.install_dir);
-                    match v.size {
-                        Some(n) => { ui.label(fmt_bytes(n)); }
-                        None => if ui.small_button("Work out size").clicked() {
+            }
+            if again {
+                let (saves, size) = (v.saves.take(), v.size);
+                self.load_view(id);
+                if let Some(n) = self.view.take() { *v = n }
+                v.saves = saves;
+                v.size = size;
+            }
+        });
+    }
+
+    fn facts(&mut self, ui: &mut Ui, g: &Game, v: &View) {
+        card(ui, |ui| {
+            let mut row = |k: &str, t: String, c: Color32| {
+                ui.horizontal(|ui| {
+                    ui.label(dim(k));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(bold(t, 15.0).color(c)));
+                });
+            };
+            let store = g.steam_minutes * 60 > v.stats.secs;
+            row(&if store { format!("Played, by {}'s count", g.source) } else { "Played".into() }, fmt_dur(self.played(g)), WARM);
+            row("Sessions", v.stats.sessions.to_string(), TEXT);
+            row("Average start", v.stats.avg_launch.map(fmt_ms).unwrap_or("–".into()), TEXT);
+            let l = self.last(g);
+            row("Last played", if l > 0 { fmt_date(l) } else { "–".into() }, TEXT);
+        });
+        card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            let id = g.id;
+            let short = |ui: &mut Ui, t: &str| { ui.add(Label::new(t).truncate()).on_hover_text(t); };
+            for (i, k) in ["Game folder", "Setup", "Saves"].into_iter().enumerate() {
+                if i > 0 { ui.add_space(4.0); }
+                ui.horizontal(|ui| {
+                    ui.label(dim(k));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| match (i, v.size) {
+                        (0, Some(n)) => { ui.label(bold(fmt_bytes(n), 14.5)); }
+                        (0, None) => if ui.small_button("Work out size").clicked() {
                             let d = g.install_dir.clone();
                             self.bg.run(move || Ev::Size(id, dir_size(Path::new(&d)).0));
-                        }
-                    }
-                    ui.end_row();
-                    ui.label(dim("Setup"));
-                    ui.label(none(&g.setup_dir, "Looked up by name when you uninstall"));
-                    if ui.small_button("Choose…").clicked() { self.bg.pick(Pick::GameSetup(id), false) }
-                    ui.end_row();
-                    ui.label(dim("Saves"));
-                    ui.label(none(&g.save_dir, "Found automatically"));
-                    if ui.small_button("Choose…").clicked() { self.bg.pick(Pick::GameSaves(id), false) }
-                    ui.end_row();
+                        },
+                        (n, _) => if ui.small_button("Choose…").clicked() { self.bg.pick(if n == 1 { Pick::GameSetup(id) } else { Pick::GameSaves(id) }, false) },
+                    });
                 });
-            });
-            self.view = Some(v);
+                let or = |s: &str, d: &str| if s.is_empty() { d.to_string() } else { s.to_string() };
+                short(ui, &match i { 0 => g.install_dir.clone(), 1 => or(&g.setup_dir, "Found by name when you uninstall"), _ => or(&g.save_dir, "Found automatically") });
+            }
         });
     }
 
@@ -1066,6 +1207,7 @@ impl App {
     fn dashboard(&mut self, ui: &mut Ui) {
         let mut days = self.dash.as_ref().map_or(30, |d| d.days);
         ui.horizontal(|ui| {
+            self.back_here(ui);
             ui.label(bold("Dashboard", 24.0));
             ui.add_space(12.0);
             for (d, n) in [(7, "7 days"), (30, "30 days"), (365, "Year"), (0, "All time")] {
@@ -1213,7 +1355,7 @@ impl App {
     }
 
     fn extract_page(&mut self, ui: &mut Ui) {
-        ui.label(bold("Extract & Merge", 24.0));
+        self.title(ui, "Extract & Merge");
         let run = self.ex.running.is_some();
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             fx::auto_scroll(ui);
@@ -1304,28 +1446,79 @@ impl App {
 
     fn setups_page(&mut self, ui: &mut Ui) {
         let v = self.setups.clone().unwrap_or_default();
-        let known: u64 = v.iter().filter_map(|s| s.bytes.or_else(|| self.sizes.get(&s.path).copied())).sum();
-        ui.label(bold("Game Setups", 24.0));
-        ui.label(dim(format!("{} items in {}.{}", v.len(), if self.set.setup_dirs.is_empty() { "no folder yet (add one in Settings)".into() } else { self.set.setup_dirs.join(" and ") }, if known > 0 { format!(" Measured so far: {}.", fmt_bytes(known)) } else { String::new() })));
-        if self.setups.is_none() && !self.set.setup_dirs.is_empty() {
+        self.title(ui, "Game Setups");
+        if self.set.setup_dirs.is_empty() {
+            ui.label("Add your download folder in Settings, under Setup folders.");
+        } else if self.setups.is_none() {
             busy(ui, "Looking…");
+        }
+        // One quiet line each, sorted by the question that matters: is it still needed?
+        let mut g: [Vec<&Setup>; 4] = Default::default();
+        for s in &v {
+            let i = match (s.kind, crate::setups::status(s, &self.games, &self.extracted)) {
+                (Kind::Unfinished, _) => 2,
+                (_, Status::Installed(_)) => 1,
+                (Kind::Other, Status::Never) => 3,
+                _ => 0,
+            };
+            g[i].push(s);
         }
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let scrolling = fx::auto_scroll(ui);
             ui.set_width(ui.available_width() - 14.0);
-            ui.spacing_mut().item_spacing.y = 6.0;
-            for s in &v {
-                let on = self.picked_setup.as_ref() == Some(&s.path);
-                if self.setup_row(ui, s, on, true) && !scrolling && self.deleting.is_none() {
-                    self.picked_setup = if on { None } else { Some(s.path.clone()) };
-                    if !on && s.bytes.is_none() && !self.sizes.contains_key(&s.path) {
-                        let p = s.path.clone();
-                        self.bg.run(move || { let n = dir_size(&p).0; Ev::SetupSize(p, n) });
+            for (v, (name, col)) in g.iter().zip([("Not installed", fx::CYAN), ("Installed", GOOD), ("Still downloading", WARN), ("Other folders and files", DIM)]) {
+                if v.is_empty() { continue }
+                card(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        fx::heading(ui, col, name);
+                        ui.label(dim(v.len().to_string()));
+                    });
+                    ui.add_space(4.0);
+                    for s in v {
+                        let on = self.picked_setup.as_ref() == Some(&s.path);
+                        if self.setup_line(ui, s, on) && !scrolling && self.deleting.is_none() {
+                            self.picked_setup = if on { None } else { Some(s.path.clone()) };
+                            if !on && s.bytes.is_none() && !self.sizes.contains_key(&s.path) {
+                                let p = s.path.clone();
+                                self.bg.run(move || { let n = dir_size(&p).0; Ev::SetupSize(p, n) });
+                            }
+                        }
+                        if on { self.setup_box(ui, s) }
                     }
-                }
-                if on { self.setup_box(ui, s) }
+                });
             }
         });
+    }
+
+    fn setup_line(&self, ui: &mut Ui, s: &Setup, on: bool) -> bool {
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+        resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &s.name));
+        if !ui.is_rect_visible(r) { return false }
+        let p = ui.painter();
+        if on || resp.hovered() || resp.has_focus() { p.rect_filled(r, 8.0, if on { Color32::from_rgb(48, 60, 122) } else { CARD }); }
+        let say = match crate::setups::status(s, &self.games, &self.extracted) {
+            _ if s.kind == Kind::Unfinished => String::new(),
+            Status::Similar(n) => format!("maybe {n}"),
+            Status::Before(_) => "had it before".into(),
+            _ => String::new(),
+        };
+        let y = r.center().y;
+        let mut j = text::LayoutJob::simple_singleline(s.name.clone(), FontId::proportional(14.5), TEXT);
+        j.wrap = text::TextWrapping::truncate_at_width(r.width() - if say.is_empty() { 250.0 } else { 440.0 });
+        let g = p.layout_job(j);
+        p.galley(pos2(r.left() + 12.0, y - g.size().y / 2.0), g, TEXT);
+        let small = FontId::proportional(13.0);
+        p.text(pos2(r.right() - 12.0, y), Align2::RIGHT_CENTER, if s.when > 0 { fmt_date(s.when) } else { String::new() }, small.clone(), DIM);
+        let size = s.bytes.or_else(|| self.sizes.get(&s.path).copied()).map(fmt_bytes);
+        p.text(pos2(r.right() - 120.0, y), Align2::RIGHT_CENTER, size.unwrap_or_default(), small.clone(), TEXT);
+        if !say.is_empty() {
+            let mut j = text::LayoutJob::simple_singleline(say, small, DIM);
+            j.wrap = text::TextWrapping::truncate_at_width(180.0);
+            let g = p.layout_job(j);
+            p.galley(pos2(r.right() - 210.0 - g.size().x, y - g.size().y / 2.0), g, DIM);
+        }
+        resp.on_hover_text(s.path.to_string_lossy()).clicked()
     }
 
     fn setup_box(&mut self, ui: &mut Ui, s: &Setup) {
@@ -1386,7 +1579,7 @@ impl App {
         diary(&format!("extract: started {}", self.ex.source));
         self.ex.log.clear();
         self.ex.end = None;
-        let j = Job { source: self.ex.source.trim().trim_matches('"').into(), dest_root: self.set.extract_dest.trim().trim_matches('"').into(), password: self.ex.pw.clone(), name_from_folder: self.set.extract_name_from_folder };
+        let j = Job { source: self.ex.source.trim().trim_matches('"').into(), dest_root: self.set.extract_dest.trim().trim_matches('"').into(), password: self.ex.pw.clone(), name_from_folder: self.set.extract_name_from_folder, previous: self.extracted.get(&norm_path(&self.ex.source)).map(PathBuf::from) };
         let b = self.bg.clone();
         std::thread::spawn(move || {
             let b2 = b.clone();
@@ -1396,16 +1589,19 @@ impl App {
     }
 
     fn settings_page(&mut self, ui: &mut Ui) {
-        ui.label(bold("Settings", 24.0));
+        self.title(ui, "Settings");
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             fx::auto_scroll(ui);
             ui.set_width(ui.available_width() - 14.0);
             card(ui, |ui| {
-                ui.label(bold("Recording play time", 17.0));
-                let mut a = self.autostart;
-                if ui.checkbox(&mut a, "Start with Windows").on_hover_text("Play time is recorded by the small GameHub icon next to the clock, even when this window is closed.").changed() {
-                    match crate::track::set_autostart(a) {
-                        Ok(_) => self.autostart = a,
+                ui.label(bold("When Windows starts", 17.0));
+                let (mut icon, mut window) = self.autostart;
+                let mut ch = ui.checkbox(&mut window, "Open GameHub").changed();
+                if ch && window { icon = true }
+                ch |= ui.add_enabled(!window, Checkbox::new(&mut icon, "Record play time")).on_hover_text("Starts only the small icon next to the clock. It records play time while this window is closed.").changed();
+                if ch {
+                    match crate::track::set_autostart(icon, window) {
+                        Ok(_) => self.autostart = (icon, window),
                         Err(e) => self.say(e, BAD),
                     }
                 }
@@ -1500,14 +1696,6 @@ impl RectShapeImage {
     }
 }
 
-fn tile(ui: &mut Ui, big: &str, small: &str) {
-    card(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.add(Label::new(bold(big, 25.0)).truncate());
-        ui.add(Label::new(dim(small)).truncate());
-    });
-}
-
 fn day_chart(ui: &mut Ui, d: &[(i64, i64)]) {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 170.0), Sense::hover());
     let plot = Rect::from_min_max(r.min + vec2(34.0, 8.0), r.max - vec2(0.0, 22.0));
@@ -1566,6 +1754,10 @@ impl eframe::App for App {
                 });
             }
         }
+        // The mouse's back button, Backspace outside a text box, or the arrow on the page.
+        let typing = ctx.egui_wants_keyboard_input();
+        let key = ctx.input(|i| i.pointer.button_pressed(PointerButton::Extra1) || i.key_pressed(Key::BrowserBack) || (i.modifiers.alt && i.key_pressed(Key::ArrowLeft)) || (!typing && i.key_pressed(Key::Backspace)));
+        if std::mem::take(&mut self.want_back) || key { self.go_back() }
         self.watch_setups();
         let (focus, close, drop) = ctx.input(|i| (i.focused, i.viewport().close_requested(), i.raw.dropped_files.first().map(|f| f.path().to_path_buf())));
         // Back from a game: show the session that just ended. Reads GameHub's own small file only.
@@ -1663,14 +1855,22 @@ impl eframe::App for App {
             Page::Game(id) => self.game_page(ui, id),
             Page::Uninstall => {
                 let Some(mut w) = self.wiz.take() else { self.page = Page::Library; return };
+                let id = w.game.id;
                 if w.show(ui, &self.bg, &mut self.set, &self.games) {
                     self.wiz = Some(w);
                 } else {
-                    self.page = Page::Library;
+                    // Its folder may be gone; if not, this goes back to the game.
+                    self.reload();
+                    if self.hist.last() == Some(&Page::Game(id)) && self.still_there(Page::Game(id)) { self.go_back() } else { self.page = Page::Library }
                     self.scan();
                 }
             }
         });
+        if self.page != self.shown {
+            if self.shown != Page::Uninstall { self.hist.push(self.shown) }
+            if self.hist.len() > 50 { self.hist.remove(0); }
+            self.shown = self.page;
+        }
         if let Some(v) = self.updated.clone() {
             let busy = self.ex.running.is_some() || self.wiz.is_some();
             Area::new(Id::unique("update")).anchor(Align2::RIGHT_BOTTOM, [-24.0, -20.0]).order(Order::Foreground).show(&ctx, |ui| {

@@ -253,7 +253,7 @@ pub fn scan(s: &Settings, old: &[Game]) -> Scan {
         for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
             let Ok(m) = e.metadata() else { continue };
             let k = np(&e.path());
-            if !m.is_dir() || k == backup || v.iter().any(|f| is_inside(&f.g.key, &k) || is_inside(&k, &f.g.key)) {
+            if !m.is_dir() || k == backup || k.ends_with(crate::extract::PART) || v.iter().any(|f| is_inside(&f.g.key, &k) || is_inside(&k, &f.g.key)) {
                 continue;
             }
             let dir = e.path().to_string_lossy().into_owned();

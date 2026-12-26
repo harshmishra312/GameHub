@@ -9,6 +9,7 @@ mod fx;
 mod icons;
 mod library;
 mod savedb;
+mod picks;
 mod saves;
 mod setups;
 mod steam;

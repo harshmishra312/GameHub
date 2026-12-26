@@ -574,14 +574,17 @@ pub fn run_tray() -> Result<(), String> {
 }
 
 const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-pub fn autostart() -> bool {
-    crate::library::hive("HKCU").open_subkey(RUN).and_then(|k| k.get_value::<String, _>("GameHub")).is_ok()
+/// (the icon starts with Windows, the window opens too)
+pub fn autostart() -> (bool, bool) {
+    let v = crate::library::hive("HKCU").open_subkey(RUN).and_then(|k| k.get_value::<String, _>("GameHub")).ok();
+    (v.is_some(), v.is_some_and(|v| !v.contains("--tray")))
 }
-pub fn set_autostart(on: bool) -> Result<(), String> {
+pub fn set_autostart(on: bool, window: bool) -> Result<(), String> {
     let k = crate::library::hive("HKCU").open_subkey_with_flags(RUN, winreg::enums::KEY_SET_VALUE).map_err(|e| e.to_string())?;
     if on {
         let e = std::env::current_exe().map_err(|e| e.to_string())?;
-        k.set_value("GameHub", &format!("\"{}\" --tray", e.display())).map_err(|e| e.to_string())
+        // Opening the window also starts the icon.
+        k.set_value("GameHub", &format!("\"{}\"{}", e.display(), if window { "" } else { " --tray" })).map_err(|e| e.to_string())
     } else {
         k.delete_value("GameHub").map_err(|e| e.to_string())
     }

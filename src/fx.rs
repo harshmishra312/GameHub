@@ -26,9 +26,9 @@ pub fn clock(ctx: &Context, on: bool) -> f32 {
 pub fn lamps(p: &Painter, r: Rect, t: f32, neon: bool) {
     let a = |s: f32, o: f32| (t * s + o).sin();
     let cool = Color32::from_rgb(104, 139, 255);
-    glow(p, pos2(r.right() - 120.0 + 70.0 * a(0.13, 0.0), r.top() + 330.0 + 60.0 * a(0.17, 1.0)), 340.0, cool.gamma_multiply(0.11));
-    glow(p, pos2(r.left() + 60.0 + 50.0 * a(0.11, 2.0), r.bottom() + 40.0), 460.0, WARM.gamma_multiply(0.12 + 0.02 * a(0.4, 0.0)));
-    glow(p, pos2(r.center().x + 220.0 * a(0.07, 4.0), r.top() - 60.0), 380.0, VIOLET.gamma_multiply(if neon { 0.16 } else { 0.08 }));
+    glow(p, pos2(r.right() - 120.0 + 190.0 * a(0.21, 0.0), r.top() + 330.0 + 150.0 * a(0.27, 1.0)), 360.0, cool.gamma_multiply(0.15));
+    glow(p, pos2(r.left() + 60.0 + 130.0 * a(0.19, 2.0), r.bottom() + 40.0), 460.0, WARM.gamma_multiply(0.12 + 0.02 * a(0.4, 0.0)));
+    glow(p, pos2(r.center().x + 330.0 * a(0.13, 4.0), r.top() - 60.0), 380.0, VIOLET.gamma_multiply(if neon { 0.18 } else { 0.12 }));
     if neon {
         glow(p, pos2(r.right() - 200.0, r.bottom() + 20.0 * a(0.2, 3.0)), 420.0, PINK.gamma_multiply(0.13));
     }

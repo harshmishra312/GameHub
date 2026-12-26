@@ -220,11 +220,15 @@ impl Db {
     }
     /// Seconds per local day, oldest first.
     pub fn per_day(&self, days: i64) -> R<Vec<(i64, i64)>> {
+        self.days(days, 0)
+    }
+    /// The same for one game, or for all with 0.
+    pub fn days(&self, days: i64, game: i64) -> R<Vec<(i64, i64)>> {
         let off = crate::util::utc_offset();
         let today = (crate::util::now() + off) / 86400;
         let mut v: Vec<(i64, i64)> = (today - days + 1..=today).map(|d| (d * 86400 - off, 0)).collect();
-        let mut s = self.0.prepare_cached("SELECT (start+?1)/86400, SUM(secs) FROM sessions WHERE (start+?1)/86400>?2 GROUP BY 1").map_err(e)?;
-        let rows = s.query_map(params![off, today - days], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(e)?;
+        let mut s = self.0.prepare_cached("SELECT (start+?1)/86400, SUM(secs) FROM sessions WHERE (start+?1)/86400>?2 AND (?3=0 OR game_id=?3) GROUP BY 1").map_err(e)?;
+        let rows = s.query_map(params![off, today - days, game], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(e)?;
         for (d, secs) in rows.flatten() {
             if let Some(x) = v.get_mut((d - (today - days + 1)).max(0) as usize) {
                 x.1 += secs;
@@ -246,6 +250,11 @@ impl Db {
     pub fn extracted(&self) -> std::collections::HashMap<String, String> {
         let Ok(mut s) = self.0.prepare_cached("SELECT source,dest FROM extracted") else { return Default::default() };
         s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|x| x.flatten().collect()).unwrap_or_default()
+    }
+    /// Game folder -> when it was extracted.
+    pub fn extracted_at(&self) -> std::collections::HashMap<String, i64> {
+        let Ok(mut s) = self.0.prepare_cached("SELECT dest,at FROM extracted") else { return Default::default() };
+        s.query_map([], |r| Ok((crate::util::norm_path(&r.get::<_, String>(0)?), r.get(1)?))).map(|x| x.flatten().collect()).unwrap_or_default()
     }
     /// (seconds in front, seconds in the background) where it is known.
     pub fn front_split(&self, since: i64) -> (i64, i64) {

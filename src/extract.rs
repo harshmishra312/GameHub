@@ -27,6 +27,8 @@ pub struct Job {
     pub dest_root: PathBuf,
     pub password: String,
     pub name_from_folder: bool,
+    /// Where this same download went the last time.
+    pub previous: Option<PathBuf>,
 }
 
 pub fn seven_zip() -> Result<PathBuf, Fail> {
@@ -232,7 +234,6 @@ pub fn run(job: &Job, cancel: &Arc<AtomicBool>, tx: &dyn Fn(Msg)) -> Result<Path
     }
     let first = list[0].1.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let name = if job.name_from_folder && job.source.is_dir() { job.source.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { clean_archive_name(&first) };
-    let dest = job.dest_root.join(safe_name(&name));
     log(format!("Found {} archive{}. Reading contents…", list.len(), if list.len() == 1 { "" } else { "s" }));
     let mut need = 0;
     for (_, a) in &list {
@@ -244,20 +245,115 @@ pub fn run(job: &Job, cancel: &Arc<AtomicBool>, tx: &dyn Fn(Msg)) -> Result<Path
             return Err(Fail::Other(format!("Not enough space: this needs about {} and {} is free.", fmt_bytes(need), fmt_bytes(f))));
         }
     }
-    let ours = !dest.exists();
-    if ours { log(format!("Creating {}", dest.display())) } else { log(format!("The folder already exists, so files will be merged into {}", dest.display())) }
-    std::fs::create_dir_all(&dest).map_err(|e| Fail::Other(e.to_string()))?;
-    let res = work(&r, &list, &dest, &log);
-    if res.is_err() {
-        if ours {
-            // Only ever a folder this run created a moment ago.
-            let _ = std::fs::remove_dir_all(&dest);
-            log("Removed the half-extracted folder.".into());
+    // Everything lands in a folder of its own first, so a failed run can never damage a game that is already there.
+    let mut part = job.dest_root.join(format!("{}{PART}", safe_name(&name)));
+    for i in 2.. {
+        if !part.exists() { break }
+        part = job.dest_root.join(format!("{} {i}{PART}", safe_name(&name)));
+    }
+    std::fs::create_dir(&part).map_err(|e| Fail::Other(e.to_string()))?;
+    if let Err(e) = work(&r, &list, &part, &log) {
+        // Only ever the folder this run created a moment ago.
+        let _ = std::fs::remove_dir_all(&part);
+        log("Removed the half-extracted folder.".into());
+        return Err(e);
+    }
+    let d = settle(&part, &job.dest_root, &safe_name(&name), job.previous.as_deref(), &log)
+        .map_err(|e| Fail::Other(format!("Everything was extracted, but Windows would not let the files be moved into place ({e}). Close the game if it is running. The files are in {}", part.display())))?;
+    log(format!("The game is in {}", d.display()));
+    Ok(d)
+}
+
+/// The end of the name a folder has while it is being filled. The library skips these.
+pub const PART: &str = ".gamehub-part";
+
+/// The one folder inside `d`, when next to it there are at most a few notes.
+fn only_folder(d: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let (mut dir, mut notes) = (None, vec![]);
+    for e in std::fs::read_dir(d).ok()?.flatten() {
+        let m = e.metadata().ok()?;
+        if m.is_dir() && !is_link(&m) {
+            if dir.replace(e.path()).is_some() { return None }
+        } else if m.is_file() && ["txt", "url", "nfo", "html", "htm", "md", "jpg", "png"].iter().any(|x| e.path().extension().is_some_and(|y| y.eq_ignore_ascii_case(x))) {
+            notes.push(e.path());
         } else {
-            log("That folder existed before, so it was left as it is. It may now hold a mix of old and new files.".into());
+            return None;
         }
     }
-    res.map(|_| dest)
+    dir.map(|d| (d, notes))
+}
+
+/// Virus scanners hold on to new files for a moment, so a refused move is tried again.
+fn move_to(a: &Path, b: &Path) -> std::io::Result<()> {
+    let mut n = 0;
+    loop {
+        match std::fs::rename(a, b) {
+            Err(e) if n < 20 && e.kind() == std::io::ErrorKind::PermissionDenied => { n += 1; std::thread::sleep(std::time::Duration::from_millis(250)) }
+            r => return r,
+        }
+    }
+}
+
+/// Moves everything in `a` over what is in `b`, replacing files with the same name.
+fn move_over(a: &Path, b: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(a)?.flatten() {
+        let (from, to) = (e.path(), b.join(e.file_name()));
+        if e.metadata()?.is_dir() && to.is_dir() {
+            move_over(&from, &to)?;
+        } else {
+            if let Ok(m) = std::fs::metadata(&to) {
+                let mut p = m.permissions();
+                if p.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    p.set_readonly(false);
+                    let _ = std::fs::set_permissions(&to, p);
+                }
+            }
+            move_to(&from, &to)?;
+        }
+    }
+    std::fs::remove_dir(a)
+}
+
+/// Puts the finished files in place without a folder inside a folder: "X.v1.0\X\X.exe" becomes "X\X.exe".
+/// `previous`: where this same download went before.
+fn settle(part: &Path, root: &Path, outer: &str, previous: Option<&Path>, log: &dyn Fn(String)) -> std::io::Result<PathBuf> {
+    let mut game = part.to_path_buf();
+    let mut name = outer.to_string();
+    let plain = norm(&clean_name(outer));
+    for _ in 0..4 {
+        let Some((d, notes)) = only_folder(&game) else { break };
+        for n in notes {
+            let to = d.join(n.file_name().unwrap_or_default());
+            if !to.exists() { move_to(&n, &to)? } else { std::fs::remove_file(&n)? }
+        }
+        let own = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let o = norm(&own);
+        // The game's own folder name is nicer than the download's, but "Windows" or "build" says nothing.
+        if name == outer && o.len() >= 3 && plain.len() >= 3 && (o.starts_with(&plain) || plain.starts_with(&o)) { name = own }
+        game = d;
+    }
+    let before = previous.filter(|p| p.is_dir() && p.parent().is_some_and(|x| np(x) == np(root)));
+    let to = match before {
+        Some(p) => p.to_path_buf(),
+        // A folder with that short name that did not come from this download is left alone.
+        None if root.join(&name).exists() => root.join(outer),
+        None => root.join(&name),
+    };
+    if to.exists() {
+        let to_in = only_folder(&to).map(|x| x.0).unwrap_or(to.clone());
+        log(format!("The game was already there, so the new files replace the old ones in {}", to_in.display()));
+        move_over(&game, &to_in)?;
+    } else {
+        move_to(&game, &to)?;
+    }
+    // What is left are the empty folders around it; this refuses to remove anything that isn't empty.
+    let mut d = game.parent();
+    while let Some(x) = d.filter(|x| x.starts_with(part)) {
+        let _ = std::fs::remove_dir(x);
+        d = x.parent();
+    }
+    Ok(to)
 }
 
 fn work(r: &Run, list: &[(usize, PathBuf)], dest: &Path, log: &dyn Fn(String)) -> Result<(), Fail> {
@@ -318,7 +414,35 @@ mod tests {
         std::fs::write(p, s).unwrap();
     }
     fn go(src: &Path, out: &Path, pw: &str) -> Result<PathBuf, Fail> {
-        run(&Job { source: src.into(), dest_root: out.into(), password: pw.into(), name_from_folder: false }, &Arc::new(AtomicBool::new(false)), &|_| {})
+        run(&Job { source: src.into(), dest_root: out.into(), password: pw.into(), name_from_folder: false, previous: None }, &Arc::new(AtomicBool::new(false)), &|_| {})
+    }
+
+    #[test]
+    fn no_folder_in_a_folder() {
+        let t = std::env::temp_dir().join(format!("gh-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let read = |p: &str| std::fs::read_to_string(t.join(p)).unwrap();
+        let s = |outer: &str, prev: Option<&Path>| settle(&t.join("p"), &t, outer, prev, &|_| {}).unwrap();
+        put(t.join("p/Liars Bar/Liar's Bar.exe"), "1");
+        put(t.join("p/readme.txt"), "note");
+        assert_eq!(s("Liars.Bar.v0.956-OFME", None), t.join("Liars Bar"));
+        assert_eq!((read("Liars Bar/Liar's Bar.exe"), read("Liars Bar/readme.txt")), ("1".into(), "note".into()));
+        assert!(!t.join("p").exists());
+        // The same download again replaces its own files and keeps the rest.
+        put(t.join("Liars Bar/save.dat"), "mine");
+        put(t.join("p/Liars Bar/Liar's Bar.exe"), "2");
+        assert_eq!(s("Liars.Bar.v0.956-OFME", Some(&t.join("Liars Bar"))), t.join("Liars Bar"));
+        assert_eq!((read("Liars Bar/Liar's Bar.exe"), read("Liars Bar/save.dat")), ("2".into(), "mine".into()));
+        // A different download never touches that folder.
+        put(t.join("p/Liars Bar/Liar's Bar.exe"), "3");
+        assert_eq!(s("Liars.Bar.v2", None), t.join("Liars.Bar.v2"));
+        assert_eq!((read("Liars Bar/Liar's Bar.exe"), read("Liars.Bar.v2/Liar's Bar.exe")), ("2".into(), "3".into()));
+        // Already flat: only the name of the download is there to use.
+        put(t.join("p/a.exe"), "4");
+        put(t.join("p/data/x"), "5");
+        assert_eq!(s("Flat", None), t.join("Flat"));
+        assert_eq!((read("Flat/a.exe"), read("Flat/data/x")), ("4".into(), "5".into()));
+        std::fs::remove_dir_all(&t).unwrap();
     }
 
     /// The exact layout described: a locked zip holding a folder and a second locked zip.
@@ -345,11 +469,13 @@ mod tests {
             assert!(!out.join("My Game v1").exists(), "failed run cleans up");
             let d = go(&src, &out, pw).unwrap();
             let read = |p: &str| std::fs::read_to_string(d.join(p)).unwrap();
-            assert_eq!(read("Game/game.exe"), "NEW");
-            assert_eq!(read("Game/extra.dll"), "extra");
-            assert_eq!(read("Game/data/keep.txt"), "keep");
-            assert!(d.join("Game/mods/ordinary.zip").is_file(), "the game's own zips stay closed");
+            assert_eq!(d, out.join("My Game v1"), "'Game' says nothing, so the download's name stays");
+            assert_eq!(read("game.exe"), "NEW");
+            assert_eq!(read("extra.dll"), "extra");
+            assert_eq!(read("data/keep.txt"), "keep");
+            assert!(d.join("mods/ordinary.zip").is_file(), "the game's own zips stay closed");
             assert!(!d.join(format!("Fix.{ext}")).exists());
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "nothing temporary is left");
             assert!(src.is_file(), "the download is never touched");
             std::fs::remove_dir_all(&t).unwrap();
         }
