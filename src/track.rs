@@ -541,6 +541,7 @@ pub fn run_tray() -> Result<(), String> {
         icon(h, NIM_ADD, "GameHub");
         diary(concat!("clock-side icon started, version ", env!("CARGO_PKG_VERSION")));
         let _ = std::fs::write(crate::config::data_dir().join("tray-version.txt"), env!("CARGO_PKG_VERSION"));
+        std::thread::spawn(crate::shortcut::refresh);
         let (tx, rx) = channel();
         let mut t = Tracker { db: Db::open()?, hwnd: h, games: vec![], active: vec![], pending: None, began: awake_ms(), tx, rx };
         t.load_games();

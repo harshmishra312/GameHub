@@ -13,6 +13,7 @@ mod savedb;
 mod picks;
 mod saves;
 mod setups;
+mod shortcut;
 mod steam;
 mod track;
 mod ui;

@@ -1,4 +1,5 @@
 **New in 0.6**
+- When GameHub gets a new icon, your desktop, Start menu and taskbar shortcuts show it too.
 - "Freshly installed" scrolls along with your games instead of staying on top.
 - New icon, and new backgrounds for Extract & Merge, Game Setups and Settings.
 - GameHub remembers your sorting, your filter, and the page and scroll position you left it on.

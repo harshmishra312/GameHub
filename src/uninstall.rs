@@ -512,7 +512,7 @@ pub fn scan_files(c: &Ctx, saves: &[PathBuf], remove_saves: bool) -> Vec<Item> {
     v
 }
 
-fn shortcuts(d: &Path, depth: u32) -> Vec<PathBuf> {
+pub fn shortcuts(d: &Path, depth: u32) -> Vec<PathBuf> {
     let mut v = vec![];
     for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
         let Ok(m) = e.metadata() else { continue };
