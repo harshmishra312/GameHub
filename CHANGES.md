@@ -1,8 +1,8 @@
-**New in 0.5**
-- Games show their version number, in the library and on their own page.
-- The game page is rearranged: big buttons for backing up saves and uninstalling, Open folder beside Play, and an eye next to the name to hide a game.
-- Backing up saves opens in its own window, and you can see when a game was last backed up.
-- More save files are recognised, such as BOMBANANA's.
-- A calmer look for the game's setup when uninstalling.
+**New in 0.6**
+- GameHub remembers your sorting, your filter, and the page and scroll position you left it on.
+- The search box shows your last five searches.
+- Missing game pictures and blurry icons are fetched from Steam and Microsoft, and a free AI service can draw what they don't have. Both can be switched off in Settings.
+- Right-click the picture on a game's page to choose your own.
+- Games, icons and backgrounds load while the window is still opening.
 
 **First time?** Download `GameHub.zip`, unpack it into a normal folder (not Program Files) and open `GameHub.exe`. Windows may say it doesn't know the program: choose **More info**, then **Run anyway**. After that GameHub updates itself.

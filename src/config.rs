@@ -20,6 +20,44 @@ pub struct Settings {
     pub steam_key: String,
     /// Slowly moving lights behind the pages.
     pub motion: bool,
+    /// Get missing pictures from the stores.
+    pub fetch_art: bool,
+    /// Have a free service draw what no store has.
+    pub draw_art: bool,
+}
+
+/// Where the window was left. Kept apart from the settings: it changes often and may be lost.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Place {
+    pub page: String,
+    pub game: i64,
+    pub scroll: f32,
+    pub sort: String,
+    pub show: String,
+    /// Newest first.
+    pub searches: Vec<String>,
+}
+impl Place {
+    fn file() -> PathBuf {
+        data_dir().join("place.json")
+    }
+    pub fn load() -> Place {
+        std::fs::read_to_string(Self::file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+    pub fn save(&self) {
+        let t = Self::file().with_extension("tmp");
+        if let Ok(j) = serde_json::to_string(self) {
+            let _ = std::fs::write(&t, j).and_then(|_| std::fs::rename(&t, Self::file()));
+        }
+    }
+    pub fn searched(&mut self, t: &str) {
+        let t = t.trim();
+        if t.chars().count() < 2 { return }
+        self.searches.retain(|x| !x.eq_ignore_ascii_case(t));
+        self.searches.insert(0, t.to_string());
+        self.searches.truncate(5);
+    }
 }
 
 impl Default for Settings {
@@ -27,7 +65,7 @@ impl Default for Settings {
         Settings {
             game_dirs: vec![], setup_dirs: vec![], backup_dir: String::new(), extract_dest: String::new(),
             extract_pw: String::new(), extract_name_from_folder: false, extract_open_done: true,
-            reg_backup: true, to_recycle: true, scan_level: 1, steam_key: String::new(), motion: true,
+            reg_backup: true, to_recycle: true, scan_level: 1, steam_key: String::new(), motion: true, fetch_art: true, draw_art: true,
         }
     }
 }
@@ -92,5 +130,20 @@ impl Settings {
         }
         s.extract_dest = s.game_dirs.last().cloned().unwrap_or_default();
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn remembers_five_searches() {
+        let mut p = Place::default();
+        for t in ["one", "two", "three", "x", "four", "five", "six", "TWO"] { p.searched(t) }
+        assert_eq!(p.searches, ["TWO", "six", "five", "four", "three"]);
+        let back: Place = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(p, back);
+        // A file from another version still opens.
+        assert_eq!(serde_json::from_str::<Place>(r#"{"sort":"Recent","new":1}"#).unwrap().sort, "Recent");
     }
 }

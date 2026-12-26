@@ -3,6 +3,7 @@
 //! with --tray it is the tiny helper by the clock. Closing the window ends that process
 //! completely, so nothing heavy stays in memory.
 mod config;
+mod covers;
 mod db;
 mod extract;
 mod fx;

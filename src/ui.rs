@@ -1,5 +1,5 @@
 //! The window. Everything slow runs on a background thread and reports back as an `Ev`.
-use crate::config::{Settings, data_dir};
+use crate::config::{Place, Settings, data_dir};
 use crate::db::{Db, Game, Mate, Session, Stats};
 use crate::extract::{Fail, Job, Msg};
 use crate::icons::Pic;
@@ -12,7 +12,7 @@ use crate::wizard::{Wizard, WizEv};
 use eframe::egui::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -34,6 +34,9 @@ pub enum Ev {
     Scan(crate::library::Scan),
     Icon(i64, Option<Pic>),
     Banner(i64, Option<Pic>),
+    /// A new picture is on disk; true for an icon.
+    Cover(i64, bool),
+    CoversDone,
     Setups(Vec<Setup>),
     SetupSize(PathBuf, u64),
     SetupGone(String, Result<(), String>),
@@ -58,6 +61,7 @@ pub enum Pick {
     BackupDir,
     GameSetup(i64),
     GameSaves(i64),
+    Cover(i64),
 }
 
 #[derive(Clone)]
@@ -79,6 +83,7 @@ impl Bg {
         std::thread::spawn(move || {
             let d = rfd::FileDialog::new();
             let r = match (p, file) {
+                (Pick::Cover(_), _) => d.add_filter("Pictures", &["png", "jpg", "jpeg"]).pick_file(),
                 (_, true) => d.add_filter("Archives", &["zip", "7z", "rar", "001", "exe"]).pick_file(),
                 _ => d.pick_folder(),
             };
@@ -99,11 +104,27 @@ enum Page {
     Game(i64),
     Uninstall,
 }
+impl Page {
+    fn name(self) -> &'static str {
+        match self { Page::Library => "library", Page::Dashboard => "dashboard", Page::Extract => "extract", Page::Setups => "setups", Page::Settings => "settings", Page::Game(_) | Page::Uninstall => "game" }
+    }
+    fn backdrop(self) -> &'static [&'static str] {
+        match self { Page::Library => &["library-bg", "library"], Page::Dashboard => &["dashboard"], Page::Extract => &["extract-bg"], Page::Setups => &["setups-bg"], Page::Settings => &["settings-bg"], _ => &[] }
+    }
+}
 #[derive(PartialEq, Clone, Copy)]
 enum Sort {
     Name,
     Recent,
     Played,
+}
+impl Sort {
+    fn name(self) -> &'static str {
+        match self { Sort::Name => "name", Sort::Recent => "recent", Sort::Played => "played" }
+    }
+    fn from(s: &str) -> Sort {
+        match s { "recent" => Sort::Recent, "played" => Sort::Played, _ => Sort::Name }
+    }
 }
 
 struct View {
@@ -188,9 +209,79 @@ struct App {
     fresh: HashMap<String, i64>,
     /// When the open game's saves were last backed up; the inner None means never.
     last_backup: (i64, Option<Option<String>>),
+    /// Where the window is, as last written down, and since when it has been different.
+    place: Place,
+    moved: Option<(Place, f64)>,
+    searches: Vec<String>,
+    search_open: bool,
+    /// How far the open page is scrolled, and where to scroll to when it first shows.
+    at: f32,
+    restore: Option<f32>,
+    filling: bool,
+    backdrop: (Option<Page>, Option<&'static str>),
+}
+
+/// Work that starts before the window exists. Windows needs about a third of a second to open
+/// one; by then the games, their icons and the first page's picture are ready.
+struct Early {
+    tx: Sender<Ev>,
+    rx: Receiver<Ev>,
+    ctx: Arc<OnceLock<Context>>,
+    db: Db,
+    set: Settings,
+    place: Place,
+    asked: Vec<i64>,
+    art: Vec<&'static str>,
+    /// The game in the strip on top of the library.
+    top: i64,
+}
+impl Early {
+    fn start() -> Result<Early, String> {
+        let (tx, rx) = channel();
+        let ctx: Arc<OnceLock<Context>> = Arc::default();
+        let (set, place, db) = (Settings::load(), Place::load(), Db::open()?);
+        let games = db.games().unwrap_or_default();
+        let go = |f: Box<dyn FnOnce(&dyn Fn(Ev)) + Send>| {
+            let (tx, ctx) = (tx.clone(), ctx.clone());
+            std::thread::spawn(move || f(&|e| {
+                let _ = tx.send(e);
+                if let Some(c) = ctx.get() { c.request_repaint() }
+            }));
+        };
+        let (s, g, x) = (set.clone(), games.clone(), db.extracted());
+        go(Box::new(move |send| send(Ev::Scan(crate::library::scan(&s, &g, &x)))));
+        let page = [Page::Dashboard, Page::Extract, Page::Setups, Page::Settings].into_iter().find(|p| p.name() == place.page).unwrap_or(Page::Library);
+        let mut art = vec![];
+        if page == Page::Library { art.push("banner") }
+        art.extend(crate::icons::first_art(page.backdrop()));
+        for n in art.clone() { go(Box::new(move |send| send(Ev::Art(n, crate::icons::art(n))))) }
+        let v: Vec<(i64, String)> = games.iter().filter(|g| g.installed && !g.hidden).map(|g| (g.id, g.exe.clone())).collect();
+        let asked = v.iter().map(|x| x.0).collect();
+        for part in v.chunks(v.len().div_ceil(2).max(1)).map(|c| c.to_vec()) {
+            go(Box::new(move |send| for (id, exe) in part { send(Ev::Icon(id, crate::icons::icon(id, &exe))) }));
+        }
+        let stats = db.all_stats().unwrap_or_default();
+        let last = |g: &Game| stats.get(&g.id).map_or(0, |s| s.last).max(g.last_played);
+        let top = games.iter().filter(|g| page == Page::Library && g.installed && !g.hidden && last(g) > 0).max_by_key(|g| last(g)).map_or(0, |g| {
+            let (id, a) = (g.id, g.app_id.clone());
+            go(Box::new(move |send| send(Ev::Banner(id, crate::icons::banner(id, &a)))));
+            id
+        });
+        Ok(Early { top, tx, rx, ctx, db, set, place, asked, art })
+    }
+}
+
+/// Test hook: GAMEHUB_TIME names a file that gets the milliseconds since the start.
+pub fn mark(what: &str) {
+    static T: std::sync::LazyLock<Option<(std::time::Instant, String)>> = std::sync::LazyLock::new(|| std::env::var("GAMEHUB_TIME").ok().map(|f| (std::time::Instant::now(), f)));
+    if let Some((t, f)) = &*T {
+        use std::io::Write;
+        if let Ok(mut o) = std::fs::OpenOptions::new().create(true).append(true).open(f) { let _ = writeln!(o, "{:8.1} {what}", t.elapsed().as_secs_f64() * 1000.0); }
+    }
 }
 
 pub fn run() {
+    mark("start");
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -207,14 +298,17 @@ pub fn run() {
         }
     }
     crate::track::ensure();
+    mark("tray checked");
+    let fail = |e: String| { rfd::MessageDialog::new().set_title("GameHub").set_description(format!("GameHub could not open its window.\n\n{e}")).show(); };
+    let early = match Early::start() { Ok(e) => e, Err(e) => { fail(e); return } };
     let o = eframe::NativeOptions {
         viewport: ViewportBuilder::default().with_title("GameHub").with_inner_size([1180.0, 760.0]).with_min_inner_size([860.0, 560.0])
             .with_icon(IconData { rgba: crate::track::app_icon_rgba(64), width: 64, height: 64 }),
         centered: true,
         ..Default::default()
     };
-    if let Err(e) = eframe::run_native("GameHub", o, Box::new(|cc| App::new(cc).map(|a| Box::new(a) as _).map_err(|e| e.into()))) {
-        rfd::MessageDialog::new().set_title("GameHub").set_description(format!("GameHub could not open its window.\n\n{e}")).show();
+    if let Err(e) = eframe::run_native("GameHub", o, Box::new(|cc| App::new(cc, early).map(|a| Box::new(a) as _).map_err(|e| e.into()))) {
+        fail(e.to_string());
     }
 }
 
@@ -527,10 +621,13 @@ fn source_color(s: &str) -> Color32 {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext) -> Result<App, String> {
+    fn new(cc: &eframe::CreationContext, early: Early) -> Result<App, String> {
+        mark("window and graphics ready");
         theme(&cc.egui_ctx);
+        mark("fonts read");
         cc.egui_ctx.send_viewport_cmd(ViewportCommand::SetTheme(SystemTheme::Dark));
-        let (tx, rx) = channel();
+        let Early { top, tx, rx, ctx, db, set, place, asked, art } = early;
+        let _ = ctx.set(cc.egui_ctx.clone());
         let bg = Bg { tx, ctx: cc.egui_ctx.clone() };
         let (icon_tx, irx) = channel::<(i64, String)>();
         let b = bg.clone();
@@ -539,23 +636,33 @@ impl App {
                 b.send(Ev::Icon(id, crate::icons::icon(id, &exe)));
             }
         });
-        let set = Settings::load();
         let pw = unprotect(&set.extract_pw).unwrap_or_default();
         let mut a = App {
-            db: Db::open()?, games: vec![], stats: HashMap::new(), page: Page::Library, rx, icon_tx, icons: HashMap::new(), tints: HashMap::new(), blended: false, banner: (0, None),
-            search: String::new(), show: String::new(), sort: Sort::Name, setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, week: vec![], art: HashMap::new(), scanning: false, view: None, dash: None,
+            db, games: vec![], stats: HashMap::new(), page: Page::Library, rx, icon_tx, icons: asked.into_iter().map(|i| (i, None)).collect(), tints: HashMap::new(), blended: false, banner: (top, None),
+            search: String::new(), show: place.show.clone(), sort: Sort::from(&place.sort), setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, week: vec![], art: art.into_iter().map(|n| (n, None)).collect(), scanning: true, view: None, dash: None,
             ex: Extract { source: String::new(), chosen: false, remember: !pw.is_empty(), pw, running: None, log: vec![], progress: None, end: None },
-            wiz: None, toast: None, updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), bg, set,
+            wiz: None, toast: None, updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), searches: place.searches.clone(), search_open: false, at: 0.0, restore: Some(place.scroll).filter(|s| *s > 0.0), filling: false, backdrop: (None, None), moved: None, place, bg, set,
         };
         a.reload();
-        // One look when the window opens. After that only the Refresh button looks again.
-        a.scan();
+        mark("games loaded");
+        // One look when the window opens, already under way. After that only the Refresh button looks again.
+        match a.place.page.as_str() {
+            "dashboard" => a.page = Page::Dashboard,
+            "extract" => a.page = Page::Extract,
+            "setups" => a.page = Page::Setups,
+            "settings" => a.page = Page::Settings,
+            "game" => match a.game(a.place.game).filter(|g| g.installed && !g.hidden).map(|g| g.id) { Some(id) => a.open(id), None => a.restore = None },
+            _ => {}
+        }
+        if a.page != Page::Library { a.hist.push(Page::Library) }
+        a.shown = a.page;
         a.bg.run(|| Ev::Update(crate::update::run()));
         // Test hook: open straight on a page for screenshots.
         match std::env::var("GAMEHUB_PAGE").unwrap_or_default().as_str() {
             "dash" => a.page = Page::Dashboard,
             "extract" => a.page = Page::Extract,
             "setups" => a.page = Page::Setups,
+            "search" => a.search_open = true,
             "hidden" => a.show = "hidden".into(),
             "settings" => a.page = Page::Settings,
             n if n.starts_with("game:") || n.starts_with("un:") || n.starts_with("backup:") => {
@@ -636,6 +743,51 @@ impl App {
             ui.vertical_centered(|ui| ui.image((t.id(), vec2(h * s.x / s.y, h))));
         }
     }
+    /// Writes down where the window is once it has stayed there for a second.
+    fn remember(&mut self, ctx: &Context, close: bool) {
+        let now = Place {
+            page: self.page.name().into(),
+            game: match (self.page, &self.wiz) { (Page::Game(i), _) => i, (_, Some(w)) => w.game.id, _ => 0 },
+            scroll: if self.page == Page::Uninstall { 0.0 } else { self.restore.unwrap_or(self.at).round() },
+            sort: self.sort.name().into(),
+            // Hidden games stay hidden the next time.
+            show: if self.show == "hidden" { String::new() } else { self.show.clone() },
+            searches: self.searches.clone(),
+        };
+        if now == self.place { self.moved = None; return }
+        let t = ctx.input(|i| i.time);
+        let since = match &self.moved { Some((p, s)) if *p == now => *s, _ => { self.moved = Some((now.clone(), t)); t } };
+        if close || t - since >= 1.0 {
+            now.save();
+            self.place = now;
+            self.moved = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(1.02 - (t - since)));
+        }
+    }
+    /// A page's scrolling part. The first time it shows, it starts where it was left.
+    fn area(&mut self, key: &'static str) -> ScrollArea {
+        let a = ScrollArea::vertical().id_salt(key).auto_shrink(false);
+        let Some(y) = self.restore else { return a };
+        // The setup list arrives a moment later, and until then the page is too short.
+        if !matches!(self.page, Page::Extract | Page::Setups) || self.setups.is_some() { self.restore = None }
+        a.vertical_scroll_offset(y)
+    }
+    fn note_search(&mut self) {
+        let mut p = Place { searches: std::mem::take(&mut self.searches), ..Default::default() };
+        p.searched(&self.search);
+        self.searches = p.searches;
+    }
+    fn fill_covers(&mut self) {
+        let test = std::env::var_os("GAMEHUB_DATA").is_some() && std::env::var_os("GAMEHUB_FETCH").is_none();
+        if self.filling || test || !(self.set.fetch_art || self.set.draw_art) { return }
+        self.filling = true;
+        let (b, g, s, d) = (self.bg.clone(), self.games.clone(), self.set.fetch_art, self.set.draw_art);
+        std::thread::spawn(move || {
+            crate::covers::fill(&g, s, d, |id, icon| b.send(Ev::Cover(id, icon)));
+            b.send(Ev::CoversDone);
+        });
+    }
     fn game(&self, id: i64) -> Option<&Game> {
         self.games.iter().find(|g| g.id == id)
     }
@@ -693,8 +845,8 @@ impl App {
     fn want_banner(&mut self, id: i64) {
         if self.banner.0 != id {
             self.banner = (id, None);
-            if let Some(a) = self.game(id).filter(|g| !g.app_id.is_empty()).map(|g| g.app_id.clone()) {
-                self.bg.run(move || Ev::Banner(id, crate::icons::banner(&a)));
+            if let Some(a) = self.game(id).map(|g| g.app_id.clone()) {
+                self.bg.run(move || Ev::Banner(id, crate::icons::banner(id, &a)));
             }
         }
     }
@@ -728,14 +880,20 @@ impl App {
         while let Ok(e) = self.rx.try_recv() {
             match e {
                 Ev::Scan(s) => {
+                    mark("scan arrived");
                     self.scanning = false;
                     if let Err(e) = self.db.store_scan(&s.games) {
                         self.say(e, BAD);
                     }
                     self.reload();
                     crate::track::reload();
+                    self.fill_covers();
                 }
+                Ev::Cover(id, true) => { self.icons.remove(&id); }
+                Ev::Cover(id, false) => if self.banner.0 == id { self.banner.0 = 0; self.want_banner(id) },
+                Ev::CoversDone => self.filling = false,
                 Ev::Icon(id, p) => {
+                    mark("icon");
                     self.tints.insert(id, p.as_ref().map_or(ACCENT, tint));
                     let t = p.map(|p| self.texture(format!("i{id}"), p));
                     self.icons.insert(id, t);
@@ -743,6 +901,7 @@ impl App {
                 Ev::Banner(id, p) if self.banner.0 == id => self.banner.1 = p.map(|p| self.texture("banner".into(), p)),
                 Ev::Banner(..) => {}
                 Ev::Art(n, p) => {
+                    mark(&format!("picture {n}"));
                     let t = p.map(|p| self.texture(n.into(), p));
                     self.art.insert(n, t);
                 }
@@ -843,6 +1002,13 @@ impl App {
         let t = x.to_string_lossy().into_owned();
         let add = |v: &mut Vec<String>| if !v.iter().any(|y| norm_path(y) == norm_path(&t)) { v.push(t.clone()) };
         match p {
+            Pick::Cover(id) => {
+                match crate::covers::choose(id, &x) {
+                    Ok(_) => { self.banner.0 = 0; self.want_banner(id) }
+                    Err(e) => self.say(e, BAD),
+                }
+                return;
+            }
             Pick::Source => { self.choose_source(&x); return }
             Pick::Dest => self.set.extract_dest = t,
             Pick::GameDir => { add(&mut self.set.game_dirs); self.scan(); }
@@ -916,6 +1082,16 @@ impl App {
     fn hero(&mut self, ui: &mut Ui, g: &Game, h: f32, small: &str, line: &str, full: bool) -> Hero {
         self.want_banner(g.id);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+        if full {
+            resp.context_menu(|ui| {
+                if ui.button("Choose a picture…").clicked() { self.bg.pick(Pick::Cover(g.id), true); ui.close(); }
+                if crate::covers::wide_file(g.id).is_file() && ui.button("Remove this picture").clicked() {
+                    crate::covers::remove(g.id);
+                    self.banner = (0, None);
+                    ui.close();
+                }
+            });
+        }
         let col = self.tints.get(&g.id).copied().unwrap_or(ACCENT);
         ui.painter().rect_filled(r, 20.0, PANEL);
         let own = self.banner.1.clone().filter(|_| self.banner.0 == g.id);
@@ -998,7 +1174,8 @@ impl App {
                     }
                 });
                 ui.label(dim("Show"));
-                field(ui, TextEdit::singleline(&mut self.search).hint_text("Search").desired_width(170.0).margin(vec2(10.0, 7.0)));
+                let r = field(ui, TextEdit::singleline(&mut self.search).hint_text("Search").desired_width(170.0).margin(vec2(10.0, 7.0)));
+                self.recent_searches(ui, &r);
             });
         });
         let q = norm(&self.search);
@@ -1039,7 +1216,7 @@ impl App {
         let mut go = None;
         ui.spacing_mut().item_spacing = vec2(gap, gap);
         // Only the visible rows are drawn, and only their icons are loaded.
-        ScrollArea::vertical().auto_shrink(false).show_rows(ui, 196.0, v.len().div_ceil(cols), |ui, rows| {
+        let out = self.area("library").show_rows(ui, 196.0, v.len().div_ceil(cols), |ui, rows| {
             let scrolling = fx::auto_scroll(ui);
             for r in rows {
                 ui.horizontal(|ui| {
@@ -1071,7 +1248,7 @@ impl App {
                         let st = self.stats.get(&g.id).and_then(|s| s.avg_launch).map(|m| format!("  ·  starts in {}", fmt_ms(m))).unwrap_or_default();
                         line(163.0, if p > 0 { format!("{}{st}", fmt_dur(p)) } else { "Not played yet".into() }, FontId::proportional(12.5), if p > 0 { WARM } else { DIM });
                         if corner_play(ui, rect, resp.id.with("play"), hot) {
-                            if !scrolling { self.play(g) }
+                            if !scrolling { self.note_search(); self.play(g) }
                         } else if resp.clicked() && !scrolling {
                             go = Some(g.id);
                         }
@@ -1079,9 +1256,51 @@ impl App {
                 });
             }
         });
+        self.at = out.state.clamped_offset().y;
         if let Some(id) = go {
+            self.note_search();
             self.open(id);
         }
+    }
+
+    /// The last five searches, under the search box while it is in use.
+    fn recent_searches(&mut self, ui: &Ui, r: &Response) {
+        if r.clicked() || r.gained_focus() { self.search_open = true }
+        if r.changed() { self.search_open = false }
+        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { self.note_search(); self.search_open = false }
+        if !self.search_open || self.searches.is_empty() { return }
+        let a = Area::new(Id::unique("searches")).fixed_pos(r.rect.left_bottom() + vec2(0.0, 6.0)).order(Order::Foreground).show(ui.ctx(), |ui| {
+            Frame::new().fill(PANEL).stroke(Stroke::new(1.0, HOVER)).corner_radius(12.0).inner_margin(6.0).show(ui, |ui| {
+                let w = r.rect.width() - 12.0;
+                ui.set_width(w);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let mut pick = None;
+                for t in &self.searches {
+                    let (q, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
+                    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, t));
+                    if resp.hovered() || resp.has_focus() { ui.painter().rect_filled(q, 8.0, HOVER); }
+                    // A small clock, then the words.
+                    let c = pos2(q.left() + 16.0, q.center().y);
+                    ui.painter().circle_stroke(c, 6.0, Stroke::new(1.3, DIM));
+                    ui.painter().line_segment([c, c - vec2(0.0, 3.5)], Stroke::new(1.3, DIM));
+                    ui.painter().line_segment([c, c + vec2(2.8, 0.0)], Stroke::new(1.3, DIM));
+                    let mut j = text::LayoutJob::simple_singleline(t.clone(), FontId::proportional(14.0), TEXT);
+                    j.wrap = text::TextWrapping::truncate_at_width(w - 40.0);
+                    let g = ui.painter().layout_job(j);
+                    ui.painter().galley(pos2(q.left() + 32.0, q.center().y - g.size().y / 2.0), g, TEXT);
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() { pick = Some(t.clone()) }
+                }
+                if ui.add(Button::new(dim("Clear")).frame(false)).clicked() { self.searches.clear(); self.search_open = false }
+                pick
+            }).inner
+        });
+        if let Some(t) = a.inner {
+            self.search = t;
+            self.note_search();
+            self.search_open = false;
+        }
+        let away = ui.input(|i| i.key_pressed(Key::Escape) || (i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !r.rect.contains(p) && !a.response.rect.contains(p))));
+        if away { self.search_open = false }
     }
 
     /// Games that came out of Extract & Merge in the last day.
@@ -1131,7 +1350,7 @@ impl App {
         if !g.installed { self.page = Page::Library; return }
         ui.horizontal(|ui| self.back_here(ui));
         let page = ui.available_height();
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let out = self.area("game").show(ui, |ui| {
             fx::auto_scroll(ui);
             ui.set_width(ui.available_width() - 14.0);
             let top = ui.cursor().top();
@@ -1178,6 +1397,7 @@ impl App {
                 _ => {}
             }
         });
+        self.at = out.state.clamped_offset().y;
     }
 
     /// The two things you do with a whole game. 1: back up saves, 2: uninstall.
@@ -1366,7 +1586,7 @@ impl App {
         }
         let d = self.dash.take().unwrap();
         let t = fx::clock(ui.ctx(), self.set.motion);
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let out = self.area("dashboard").show(ui, |ui| {
             fx::auto_scroll(ui);
             ui.set_width(ui.available_width() - 14.0);
             ui.spacing_mut().item_spacing.y = 12.0;
@@ -1439,6 +1659,7 @@ impl App {
                 });
             }
         });
+        self.at = out.state.clamped_offset().y;
         if self.dash.is_none() { self.dash = Some(d) }
     }
 
@@ -1499,7 +1720,7 @@ impl App {
     fn extract_page(&mut self, ui: &mut Ui) {
         self.title(ui, "Extract & Merge");
         let run = self.ex.running.is_some();
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let out = self.area("extract").show(ui, |ui| {
             fx::auto_scroll(ui);
             ui.set_width(ui.available_width() - 14.0);
             card(ui, |ui| {
@@ -1584,6 +1805,7 @@ impl App {
                 ui.label(dim(l));
             }
         });
+        self.at = out.state.clamped_offset().y;
     }
 
     fn setups_page(&mut self, ui: &mut Ui) {
@@ -1605,7 +1827,7 @@ impl App {
             };
             g[i].push(s);
         }
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let out = self.area("setups").show(ui, |ui| {
             let scrolling = fx::auto_scroll(ui);
             ui.set_width(ui.available_width() - 14.0);
             for (v, (name, col)) in g.iter().zip([("Not installed", fx::CYAN), ("Installed", GOOD), ("Still downloading", WARN), ("Other folders and files", DIM)]) {
@@ -1631,6 +1853,7 @@ impl App {
                 });
             }
         });
+        self.at = out.state.clamped_offset().y;
     }
 
     fn setup_line(&self, ui: &mut Ui, s: &Setup, on: bool) -> bool {
@@ -1732,7 +1955,7 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut Ui) {
         self.title(ui, "Settings");
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let out = self.area("settings").show(ui, |ui| {
             fx::auto_scroll(ui);
             ui.set_width(ui.available_width() - 14.0);
             card(ui, |ui| {
@@ -1751,6 +1974,9 @@ impl App {
             card(ui, |ui| {
                 ui.label(bold("Look", 17.0));
                 if ui.checkbox(&mut self.set.motion, "Slowly moving lights in the background").changed() { self.save_set() }
+                let a = ui.checkbox(&mut self.set.fetch_art, "Get missing game pictures from Steam and Microsoft").on_hover_text("Looks a game up by its name, once. Hidden games are left out.").changed();
+                let b = ui.checkbox(&mut self.set.draw_art, "Let a free AI service draw what the stores don't have").on_hover_text("Sends only the game's name to pollinations.ai. Hidden games are left out.").changed();
+                if a || b { self.save_set(); self.fill_covers() }
             });
             let mut changed = false;
             let mut rescan = false;
@@ -1827,6 +2053,7 @@ impl App {
                 });
             });
         });
+        self.at = out.state.clamped_offset().y;
     }
 }
 
@@ -1878,8 +2105,9 @@ impl eframe::App for App {
     fn clear_color(&self, _: &Visuals) -> [f32; 4] {
         BG.to_normalized_gamma_f32()
     }
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _f: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(c) = _f.info().cpu_usage { mark(&format!("frame {:.2}", c * 1000.0)); }
         self.events();
         // Test hook: save a picture of the window to this file, then close.
         if let Ok(f) = std::env::var("GAMEHUB_SHOT") {
@@ -1932,7 +2160,8 @@ impl eframe::App for App {
         let p = ctx.layer_painter(LayerId::background());
         let t = fx::clock(&ctx, self.set.motion);
         let dash = self.page == Page::Dashboard;
-        let pic = match self.page { Page::Dashboard => self.art("dashboard"), Page::Library => self.art("library"), _ => None };
+        if self.backdrop.0 != Some(self.page) { self.backdrop = (Some(self.page), crate::icons::first_art(self.page.backdrop())) }
+        let pic = self.backdrop.1.and_then(|n| self.art(n));
         if let Some(i) = &pic {
             let s = i.resolution_vec2();
             let (ra, rb) = (s.x / s.y, full.width() / full.height());
@@ -2012,7 +2241,10 @@ impl eframe::App for App {
             if self.shown != Page::Uninstall { self.hist.push(self.shown) }
             if self.hist.len() > 50 { self.hist.remove(0); }
             self.shown = self.page;
+            self.restore = None;
+            self.search_open = false;
         }
+        self.remember(&ctx, close);
         if let Some(v) = self.updated.clone() {
             let busy = self.ex.running.is_some() || self.wiz.is_some();
             Area::new(Id::unique("update")).anchor(Align2::RIGHT_BOTTOM, [-24.0, -20.0]).order(Order::Foreground).show(&ctx, |ui| {
