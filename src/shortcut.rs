@@ -77,6 +77,11 @@ fn text(b: &[u16]) -> String {
     String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())])
 }
 
+/// The same file, also when one name is written the short way (C:\\Users\\RUNNER~1).
+fn same(a: &Path, b: &Path) -> bool {
+    norm_path(&a.to_string_lossy()) == norm_path(&b.to_string_lossy()) || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 fn icon_name() -> String {
     let h = ICO.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
     format!("gamehub-icon-{h:016x}.ico")
@@ -86,10 +91,11 @@ fn icon_name() -> String {
 /// given an icon of its own by the person.
 fn point(p: &Path, exe: &Path, ico: &Path) -> bool {
     let Some(l) = Link::open(p) else { return false };
-    let (e, i) = (norm_path(&exe.to_string_lossy()), l.icon());
-    if norm_path(&l.target()) != e { return false }
-    let ours = i.is_empty() || norm_path(&i) == e || Path::new(&i).file_name().is_some_and(|n| n.to_string_lossy().starts_with("gamehub-icon-"));
-    if !ours || norm_path(&i) == norm_path(&ico.to_string_lossy()) || !l.set_icon(ico) || !l.save(p) { return false }
+    let i = l.icon();
+    let i = Path::new(&i);
+    if !same(Path::new(&l.target()), exe) { return false }
+    let ours = i.as_os_str().is_empty() || same(i, exe) || i.file_name().is_some_and(|n| n.to_string_lossy().starts_with("gamehub-icon-"));
+    if !ours || same(i, ico) || !l.set_icon(ico) || !l.save(p) { return false }
     let w = wide(&p.to_string_lossy());
     unsafe { SHChangeNotify(SHCNE_UPDATEITEM as _, SHCNF_PATHW, w.as_ptr() as _, std::ptr::null()) };
     true
@@ -132,19 +138,18 @@ mod tests {
                 assert!(l.set_target(t) && i.is_none_or(|i| l.set_icon(i)) && l.save(&p));
                 p
             };
-            let icon = |p: &Path| norm_path(&Link::open(p).unwrap().icon());
-            let np = |p: &Path| norm_path(&p.to_string_lossy());
+            let shows = |p: &Path, i: &Path| same(Path::new(&Link::open(p).unwrap().icon()), i);
             let l = make("plain.lnk", &exe, None);
             assert!(point(&l, &exe, &a));
-            assert_eq!(icon(&l), np(&a));
+            assert!(shows(&l, &a));
             assert!(!point(&l, &exe, &a), "nothing left to do");
             assert!(point(&l, &exe, &b), "the next icon replaces it");
-            assert_eq!((icon(&l), norm_path(&Link::open(&l).unwrap().target())), (np(&b), np(&exe)));
+            assert!(shows(&l, &b) && same(Path::new(&Link::open(&l).unwrap().target()), &exe));
             let l = make("other.lnk", &other, None);
             assert!(!point(&l, &exe, &a));
             let l = make("own.lnk", &exe, Some(&mine));
             assert!(!point(&l, &exe, &a));
-            assert_eq!(icon(&l), np(&mine));
+            assert!(shows(&l, &mine));
         });
         let _ = std::fs::remove_dir_all(&d);
     }
