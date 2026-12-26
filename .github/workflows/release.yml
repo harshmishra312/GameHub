@@ -1,0 +1,29 @@
+# Pushing a tag such as v0.3.0 builds GameHub and publishes it. Friends' copies pick it up by themselves.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag and Cargo.toml must agree
+        shell: bash
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup default stable
+      - name: Test
+        shell: bash
+        run: GAMEHUB_7Z="$(cygpath -w "$PWD/bin/7z.exe")" cargo test --locked -- --skip invented_game
+      - run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: ./tools/package.ps1
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" GameHub.zip --title "GameHub ${GITHUB_REF_NAME#v}" --notes-file CHANGES.md

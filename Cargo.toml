@@ -1,0 +1,36 @@
+[package]
+name = "gamehub"
+version = "0.3.0"
+edition = "2024"
+
+[[bin]]
+name = "GameHub"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+egui = "0.38.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winreg = "0.56.0"
+windows-sys = { version = "0.101.0", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Networking_WinHttp", "Win32_Security",
+  "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com",
+  "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader",
+  "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation",
+  "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming",
+  "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+rfd = { version = "0.18.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

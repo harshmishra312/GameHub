@@ -1,0 +1,1741 @@
+//! The window. Everything slow runs on a background thread and reports back as an `Ev`.
+use crate::config::{Settings, data_dir};
+use crate::db::{Db, Game, Mate, Session, Stats};
+use crate::extract::{Fail, Job, Msg};
+use crate::icons::Pic;
+use crate::fx;
+use crate::saves::{Grade, Hit};
+use crate::setups::{Kind, Setup, Status};
+use crate::util::*;
+use crate::wizard::{Wizard, WizEv};
+use eframe::egui::*;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+// Midnight blue lit by two lamps: a cool one top right and a warm one bottom left.
+pub const BG: Color32 = Color32::from_rgb(12, 15, 30);
+pub const PANEL: Color32 = Color32::from_rgb(22, 27, 50);
+pub const CARD: Color32 = Color32::from_rgb(32, 39, 69);
+pub const HOVER: Color32 = Color32::from_rgb(43, 52, 90);
+pub const LINE: Color32 = Color32::from_rgb(41, 48, 82);
+pub const TEXT: Color32 = Color32::from_rgb(242, 239, 248);
+pub const DIM: Color32 = Color32::from_rgb(159, 166, 195);
+pub const ACCENT: Color32 = Color32::from_rgb(104, 139, 255);
+pub const WARM: Color32 = Color32::from_rgb(255, 186, 107);
+pub const WARN: Color32 = Color32::from_rgb(250, 188, 88);
+pub const BAD: Color32 = Color32::from_rgb(250, 124, 134);
+pub const GOOD: Color32 = Color32::from_rgb(98, 212, 160);
+
+pub enum Ev {
+    Scan(crate::library::Scan),
+    Icon(i64, Option<Pic>),
+    Banner(i64, Option<Pic>),
+    Setups(Vec<Setup>),
+    SetupSize(PathBuf, u64),
+    SetupGone(String, Result<(), String>),
+    Art(&'static str, Option<Pic>),
+    Saves(i64, Vec<Hit>),
+    Size(i64, u64),
+    BackedUp(Result<String, String>),
+    Extract(Msg),
+    SaveDb(Result<usize, String>),
+    Update(Result<Option<String>, String>),
+    Picked(Pick, PathBuf),
+    Wiz(WizEv),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pick {
+    Source,
+    Dest,
+    GameDir,
+    SetupDir,
+    BackupDir,
+    GameSetup(i64),
+    GameSaves(i64),
+}
+
+#[derive(Clone)]
+pub struct Bg {
+    pub tx: Sender<Ev>,
+    pub ctx: Context,
+}
+impl Bg {
+    pub fn send(&self, e: Ev) {
+        let _ = self.tx.send(e);
+        self.ctx.request_repaint();
+    }
+    pub fn run(&self, f: impl FnOnce() -> Ev + Send + 'static) {
+        let b = self.clone();
+        std::thread::spawn(move || b.send(f()));
+    }
+    pub fn pick(&self, p: Pick, file: bool) {
+        let b = self.clone();
+        std::thread::spawn(move || {
+            let d = rfd::FileDialog::new();
+            let r = match (p, file) {
+                (_, true) => d.add_filter("Archives", &["zip", "7z", "rar", "001", "exe"]).pick_file(),
+                _ => d.pick_folder(),
+            };
+            if let Some(x) = r {
+                b.send(Ev::Picked(p, x));
+            }
+        });
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Page {
+    Library,
+    Dashboard,
+    Extract,
+    Setups,
+    Settings,
+    Game(i64),
+    Uninstall,
+}
+#[derive(PartialEq, Clone, Copy)]
+enum Sort {
+    Name,
+    Recent,
+    Played,
+}
+
+struct View {
+    sessions: Vec<(Session, Vec<(String, Option<f64>)>)>,
+    stats: Stats,
+    saves: Option<Vec<(bool, Hit)>>,
+    looking: bool,
+    size: Option<u64>,
+    add_to: Option<i64>,
+    mate: String,
+    mins: String,
+}
+
+struct Dash {
+    days: i64,
+    year: Vec<(i64, i64)>,
+    split: (i64, i64),
+    totals: Vec<(String, i64, i64, Option<i64>)>,
+    per_day: Vec<(i64, i64)>,
+    mates: Vec<Mate>,
+    first: Option<i64>,
+}
+
+struct Extract {
+    source: String,
+    /// The person chose the source, so a new download does not replace it.
+    chosen: bool,
+    pw: String,
+    remember: bool,
+    running: Option<Arc<AtomicBool>>,
+    log: Vec<String>,
+    progress: Option<(String, u8)>,
+    end: Option<Result<PathBuf, Fail>>,
+}
+
+struct App {
+    db: Db,
+    set: Settings,
+    games: Vec<Game>,
+    stats: HashMap<i64, Stats>,
+    page: Page,
+    bg: Bg,
+    rx: Receiver<Ev>,
+    icon_tx: Sender<(i64, String)>,
+    icons: HashMap<i64, Option<TextureHandle>>,
+    tints: HashMap<i64, Color32>,
+    blended: bool,
+    banner: (i64, Option<TextureHandle>),
+    search: String,
+    /// "" all, "hidden", or a store name.
+    show: String,
+    sort: Sort,
+    setups: Option<Vec<Setup>>,
+    extracted: HashMap<String, String>,
+    sizes: HashMap<PathBuf, u64>,
+    picked_setup: Option<PathBuf>,
+    deleting: Option<PathBuf>,
+    watch: Option<crate::setups::Watch>,
+    week: Vec<(i64, i64)>,
+    art: HashMap<&'static str, Option<TextureHandle>>,
+    scanning: bool,
+    view: Option<View>,
+    dash: Option<Dash>,
+    ex: Extract,
+    wiz: Option<Wizard>,
+    toast: Option<(String, Color32, f64)>,
+    /// An installed update, used from the next start.
+    updated: Option<String>,
+    autostart: bool,
+    key_box: String,
+    db_busy: bool,
+    focused: bool,
+}
+
+pub fn run() {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let id = std::env::var("GAMEHUB_DATA").map(|d| norm(&d)).unwrap_or_default();
+        CreateMutexW(std::ptr::null(), 0, wide(&format!("Local\\GameHubWindow{id}")).as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let w = FindWindowW(wide("Window Class").as_ptr(), wide("GameHub").as_ptr());
+            if !w.is_null() {
+                ShowWindow(w, SW_RESTORE);
+                SetForegroundWindow(w);
+            }
+            return;
+        }
+    }
+    crate::track::ensure();
+    let o = eframe::NativeOptions {
+        viewport: ViewportBuilder::default().with_title("GameHub").with_inner_size([1180.0, 760.0]).with_min_inner_size([860.0, 560.0])
+            .with_icon(IconData { rgba: crate::track::app_icon_rgba(64), width: 64, height: 64 }),
+        centered: true,
+        ..Default::default()
+    };
+    if let Err(e) = eframe::run_native("GameHub", o, Box::new(|cc| App::new(cc).map(|a| Box::new(a) as _).map_err(|e| e.into()))) {
+        rfd::MessageDialog::new().set_title("GameHub").set_description(format!("GameHub could not open its window.\n\n{e}")).show();
+    }
+}
+
+fn theme(ctx: &Context) {
+    let mut f = FontDefinitions::default();
+    let win = known().windows.join("Fonts");
+    for (n, file) in [("ui", "segoeui.ttf"), ("bold", "seguisb.ttf"), ("head", "bahnschrift.ttf")] {
+        if let Ok(b) = std::fs::read(win.join(file)) {
+            f.font_data.insert(n.into(), Arc::new(FontData::from_owned(b)));
+            let base = f.families[&FontFamily::Proportional].clone();
+            f.families.insert(if n == "ui" { FontFamily::Proportional } else { FontFamily::Name(n.into()) }, std::iter::once(n.to_string()).chain(base.into_iter().filter(|x| x != "ui")).collect());
+        }
+    }
+    let p = f.families[&FontFamily::Proportional].clone();
+    for n in ["bold", "head"] {
+        f.families.entry(FontFamily::Name(n.into())).or_insert(p.clone());
+    }
+    ctx.set_fonts(f);
+    ctx.set_theme(Theme::Dark);
+    // One notch of the wheel moves about half a row of games.
+    ctx.options_mut(|o| o.input_options.line_scroll_speed = 110.0);
+    ctx.all_styles_mut(|s| {
+        let v = &mut s.visuals;
+        v.dark_mode = true;
+        v.panel_fill = Color32::TRANSPARENT;
+        v.window_fill = PANEL;
+        v.window_stroke = Stroke::new(1.0, LINE);
+        v.extreme_bg_color = Color32::from_rgb(9, 11, 23);
+        v.window_corner_radius = CornerRadius::same(16);
+        v.faint_bg_color = CARD;
+        v.override_text_color = Some(TEXT);
+        v.hyperlink_color = Color32::from_rgb(125, 175, 255);
+        v.selection.bg_fill = Color32::from_rgb(66, 84, 168);
+        v.selection.stroke = Stroke::new(1.0, TEXT);
+        for (w, bg, line) in [(&mut v.widgets.inactive, CARD, LINE), (&mut v.widgets.hovered, HOVER, ACCENT), (&mut v.widgets.active, HOVER, ACCENT), (&mut v.widgets.open, HOVER, LINE), (&mut v.widgets.noninteractive, PANEL, LINE)] {
+            w.bg_fill = bg;
+            w.weak_bg_fill = bg;
+            w.bg_stroke = Stroke::new(1.0, line);
+            w.fg_stroke = Stroke::new(1.5, TEXT);
+            w.corner_radius = CornerRadius::same(9);
+        }
+        s.interaction.selectable_labels = false;
+        s.spacing.scroll.bar_width = 9.0;
+        s.spacing.item_spacing = vec2(8.0, 8.0);
+        s.spacing.button_padding = vec2(14.0, 7.0);
+        s.spacing.icon_width = 18.0;
+        s.spacing.icon_width_inner = 10.0;
+        s.text_styles.insert(TextStyle::Body, FontId::proportional(14.5));
+        s.text_styles.insert(TextStyle::Button, FontId::proportional(14.5));
+        s.text_styles.insert(TextStyle::Small, FontId::proportional(12.5));
+    });
+}
+
+pub fn bold(t: impl Into<String>, size: f32) -> RichText {
+    RichText::new(t).font(FontId::new(size, FontFamily::Name(if size >= 17.0 { "head" } else { "bold" }.into())))
+}
+pub fn dim(t: impl Into<String>) -> RichText {
+    RichText::new(t).color(DIM).size(13.0)
+}
+/// A text box. Ctrl+V works by itself; a right-click offers Paste too.
+fn field(ui: &mut Ui, t: TextEdit) -> Response {
+    let r = ui.add(t);
+    r.context_menu(|ui| {
+        if ui.button("Paste").clicked() {
+            r.request_focus();
+            ui.ctx().send_viewport_cmd(ViewportCommand::RequestPaste);
+            ui.close();
+        }
+    });
+    r
+}
+pub fn primary(ui: &mut Ui, on: bool, t: &str) -> bool {
+    ui.add_enabled(on, Button::new(RichText::new(t).color(Color32::WHITE)).fill(Color32::from_rgb(70, 98, 224)).stroke(Stroke::NONE)).clicked()
+}
+pub fn danger(ui: &mut Ui, on: bool, t: &str) -> bool {
+    ui.add_enabled(on, Button::new(RichText::new(t).color(Color32::WHITE)).fill(Color32::from_rgb(176, 42, 55)).stroke(Stroke::NONE)).clicked()
+}
+pub fn card<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {
+    Frame::new().fill(PANEL.gamma_multiply(0.86)).stroke(Stroke::new(1.0, LINE)).corner_radius(16.0).inner_margin(18.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        f(ui)
+    }).inner
+}
+/// A soft light: bright in the middle, gone at the edge. One small mesh, no image.
+pub fn glow(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let mut m = Mesh::default();
+    m.colored_vertex(c, col);
+    // Two rings follow a curve, so no edge is visible.
+    for (k, a) in [(0.45, 0.42), (1.0, 0.0)] {
+        for i in 0..40 {
+            let t = i as f32 / 40.0 * std::f32::consts::TAU;
+            m.colored_vertex(c + vec2(t.cos(), t.sin()) * r * k, col.gamma_multiply(a));
+        }
+    }
+    for i in 0..40u32 {
+        let j = (i + 1) % 40;
+        m.add_triangle(0, 1 + i, 1 + j);
+        m.add_triangle(1 + i, 41 + i, 41 + j);
+        m.add_triangle(1 + i, 41 + j, 1 + j);
+    }
+    p.add(Shape::mesh(m));
+}
+/// Darkens left to right so text stays readable on artwork.
+fn shade(p: &Painter, r: Rect, a: Color32, b: Color32) {
+    let mut m = Mesh::default();
+    m.colored_vertex(r.left_top(), a);
+    m.colored_vertex(r.right_top(), b);
+    m.colored_vertex(r.right_bottom(), b);
+    m.colored_vertex(r.left_bottom(), a);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(0, 2, 3);
+    p.add(Shape::mesh(m));
+}
+/// The one warm button, so it is always clear where to click to play.
+fn play_button(ui: &mut Ui) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(116.0, 40.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Play"));
+    let h = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
+    glow(ui.painter(), r.center(), 90.0, WARM.gamma_multiply(0.16 + 0.16 * h));
+    ui.painter().rect_filled(r, 20.0, WARM.lerp_to_gamma(Color32::WHITE, 0.25 * h));
+    let ink = Color32::from_rgb(48, 26, 8);
+    let c = pos2(r.left() + 34.0, r.center().y);
+    ui.painter().add(Shape::convex_polygon(vec![c + vec2(-5.0, -7.0), c + vec2(7.0, 0.0), c + vec2(-5.0, 7.0)], ink, Stroke::NONE));
+    ui.painter().text(pos2(c.x + 16.0, c.y), Align2::LEFT_CENTER, "Play", FontId::new(17.0, FontFamily::Name("bold".into())), ink);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+/// The icon's own colour, used as light behind it.
+fn tint(p: &Pic) -> Color32 {
+    let (mut s, mut n) = ([0f32; 3], 0.001f32);
+    for q in p.rgba.chunks_exact(4).step_by(7) {
+        let (hi, lo) = (q[..3].iter().max().unwrap(), q[..3].iter().min().unwrap());
+        let w = (*hi - *lo) as f32 / 255.0 * q[3] as f32 / 255.0;
+        for i in 0..3 { s[i] += q[i] as f32 * w }
+        n += w;
+    }
+    if n < 25.0 { return ACCENT }
+    let v = s.map(|x| x / n);
+    let k = 230.0 / v.iter().cloned().fold(1.0, f32::max);
+    Color32::from_rgb((v[0] * k) as u8, (v[1] * k) as u8, (v[2] * k) as u8)
+}
+/// Text in a fixed-width column, aligned left and cut short if needed.
+fn cell(ui: &mut Ui, w: f32, t: impl Into<WidgetText>) -> Response {
+    ui.allocate_ui_with_layout(vec2(w, 20.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_width(w);
+        ui.add(Label::new(t).truncate())
+    }).inner
+}
+/// Paints Windows' own title bar in the app's colour, so there is no visible edge.
+fn blend_title_bar() {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    unsafe {
+        let w = FindWindowW(wide("Window Class").as_ptr(), wide("GameHub").as_ptr());
+        let c = BG.r() as u32 | (BG.g() as u32) << 8 | (BG.b() as u32) << 16;
+        // 20 dark buttons, 34 border, 35 bar, 36 title text (hidden: the name is in the sidebar).
+        for (k, v) in [(20u32, 1u32), (34, c), (35, c), (36, c)] {
+            DwmSetWindowAttribute(w, k as _, &v as *const u32 as _, 4);
+        }
+    }
+}
+fn nav_icon(p: &Painter, c: Pos2, i: usize, col: Color32) {
+    let s = Stroke::new(1.8, col);
+    match i {
+        0 => for (x, y) in [(-4.5, -4.5), (4.5, -4.5), (-4.5, 4.5), (4.5, 4.5)] {
+            p.rect_filled(Rect::from_center_size(c + vec2(x, y), vec2(7.0, 7.0)), 2.0, col);
+        },
+        1 => for (x, h) in [(-6.0, 7.0), (0.0, 15.0), (6.0, 11.0)] {
+            p.rect_filled(Rect::from_min_max(c + vec2(x - 2.0, 8.0 - h), c + vec2(x + 2.0, 8.0)), 1.5, col);
+        },
+        2 => {
+            for x in [-7.0, 7.0] { p.line_segment([c + vec2(x, -8.0), c + vec2(0.0, 0.0)], s); }
+            p.line_segment([c, c + vec2(0.0, 8.0)], s);
+            p.line_segment([c + vec2(-4.0, 4.0), c + vec2(0.0, 8.0)], s);
+            p.line_segment([c + vec2(4.0, 4.0), c + vec2(0.0, 8.0)], s);
+        }
+        3 => {
+            // A box with a lid.
+            p.rect_stroke(Rect::from_center_size(c + vec2(0.0, 2.5), vec2(14.0, 11.0)), 2.0, s, StrokeKind::Middle);
+            p.rect_filled(Rect::from_center_size(c + vec2(0.0, -5.5), vec2(17.0, 4.5)), 1.5, col);
+            p.line_segment([c + vec2(-2.5, 1.0), c + vec2(2.5, 1.0)], s);
+        }
+        _ => for (y, x) in [(-5.0, 3.0), (5.0, -3.0)] {
+            p.line_segment([c + vec2(-8.0, y), c + vec2(8.0, y)], s);
+            p.circle(c + vec2(x, y), 3.2, BG, s);
+        },
+    }
+}
+pub fn note(ui: &mut Ui, c: Color32, t: &str) {
+    Frame::new().fill(c.gamma_multiply(0.12)).stroke(Stroke::new(1.0, c.gamma_multiply(0.6))).corner_radius(8.0).inner_margin(12.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(t);
+    });
+}
+pub fn busy(ui: &mut Ui, t: &str) {
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.label(dim(t));
+    });
+}
+pub fn hit_row(ui: &mut Ui, tick: Option<&mut bool>, h: &Hit) {
+    ui.horizontal(|ui| {
+        if let Some(t) = tick {
+            ui.checkbox(t, "");
+        }
+        let (t, c) = match h.grade {
+            Grade::Confirmed => ("Save", GOOD),
+            Grade::Likely => ("Probably a save", WARN),
+            Grade::SettingsOnly => ("Settings, not a save", DIM),
+        };
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add(Label::new(h.label()).truncate()).on_hover_text(h.label());
+            let when = if h.newest > 0 { format!(", last changed {}", fmt_date(h.newest)) } else { String::new() };
+            let size = if h.reg.is_some() { "in the registry".into() } else { format!("{} file{}, {}", h.files, if h.files == 1 { "" } else { "s" }, fmt_bytes(h.bytes)) };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t).color(c).size(13.0));
+                ui.label(dim(format!("{size}{when}. {}.", h.why)));
+            });
+        });
+    });
+}
+
+fn source_color(s: &str) -> Color32 {
+    match s {
+        "Steam" => Color32::from_rgb(120, 180, 240),
+        "EXE" => Color32::from_rgb(170, 182, 206),
+        _ => Color32::from_rgb(178, 164, 250),
+    }
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext) -> Result<App, String> {
+        theme(&cc.egui_ctx);
+        cc.egui_ctx.send_viewport_cmd(ViewportCommand::SetTheme(SystemTheme::Dark));
+        let (tx, rx) = channel();
+        let bg = Bg { tx, ctx: cc.egui_ctx.clone() };
+        let (icon_tx, irx) = channel::<(i64, String)>();
+        let b = bg.clone();
+        std::thread::spawn(move || {
+            for (id, exe) in irx {
+                b.send(Ev::Icon(id, crate::icons::icon(id, &exe)));
+            }
+        });
+        let set = Settings::load();
+        let pw = unprotect(&set.extract_pw).unwrap_or_default();
+        let mut a = App {
+            db: Db::open()?, games: vec![], stats: HashMap::new(), page: Page::Library, rx, icon_tx, icons: HashMap::new(), tints: HashMap::new(), blended: false, banner: (0, None),
+            search: String::new(), show: String::new(), sort: Sort::Name, setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, week: vec![], art: HashMap::new(), scanning: false, view: None, dash: None,
+            ex: Extract { source: String::new(), chosen: false, remember: !pw.is_empty(), pw, running: None, log: vec![], progress: None, end: None },
+            wiz: None, toast: None, updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, bg, set,
+        };
+        a.reload();
+        // One look when the window opens. After that only the Refresh button looks again.
+        a.scan();
+        a.bg.run(|| Ev::Update(crate::update::run()));
+        // Test hook: open straight on a page for screenshots.
+        match std::env::var("GAMEHUB_PAGE").unwrap_or_default().as_str() {
+            "dash" => a.page = Page::Dashboard,
+            "extract" => a.page = Page::Extract,
+            "setups" => a.page = Page::Setups,
+            "hidden" => a.show = "hidden".into(),
+            "settings" => a.page = Page::Settings,
+            n if n.starts_with("game:") || n.starts_with("un:") => {
+                let (k, n) = n.split_once(':').unwrap();
+                if let Some(id) = a.games.iter().find(|g| g.name == n).map(|g| g.id) {
+                    a.open(id);
+                    if k == "un" {
+                        a.start_wizard(id);
+                        if let (Some(w), Ok(s)) = (&mut a.wiz, std::env::var("GAMEHUB_STEP")) {
+                            w.preview(&s, &a.bg, &a.set, &a.games);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(a)
+    }
+
+    fn reload(&mut self) {
+        self.games = self.db.games().unwrap_or_default();
+        self.stats = self.db.all_stats().unwrap_or_default();
+        self.week = self.db.per_day(7).unwrap_or_default();
+        self.extracted = self.db.extracted();
+        self.dash = None;
+    }
+    fn say(&mut self, t: impl Into<String>, c: Color32) {
+        let t = t.into();
+        diary(&format!("{}: {t}", if c == BAD { "PROBLEM" } else { "message" }));
+        self.toast = Some((t, c, self.bg.ctx.input(|i| i.time) + 6.0));
+    }
+    fn save_set(&mut self) {
+        if let Err(e) = self.set.save() {
+            self.say(e, BAD);
+        }
+    }
+    fn scan(&mut self) {
+        if !self.scanning {
+            self.scanning = true;
+            let (s, g) = (self.set.clone(), self.games.clone());
+            self.bg.run(move || Ev::Scan(crate::library::scan(&s, &g)));
+        }
+    }
+    fn find_setups(&self) {
+        let d = self.set.setup_dirs.clone();
+        self.bg.run(move || Ev::Setups(crate::setups::list(&d)));
+    }
+    /// The setup list is read when one of its two pages opens; while it is open Windows
+    /// reports changes. On every other page nothing looks at those folders.
+    fn watch_setups(&mut self) {
+        let need = matches!(self.page, Page::Extract | Page::Setups);
+        if need && self.watch.is_none() {
+            self.find_setups();
+            let (b, d) = (self.bg.clone(), self.set.setup_dirs.clone());
+            self.watch = crate::setups::watch(&self.set.setup_dirs, move || b.send(Ev::Setups(crate::setups::list(&d))));
+        } else if !need {
+            self.watch = None;
+        }
+    }
+    /// Optional pictures from the "art" folder next to the program.
+    fn art(&mut self, n: &'static str) -> Option<TextureHandle> {
+        if let Some(t) = self.art.get(n) {
+            return t.clone();
+        }
+        self.art.insert(n, None);
+        self.bg.run(move || Ev::Art(n, crate::icons::art(n)));
+        None
+    }
+    /// The sleepy robot for empty lists.
+    fn robot(&mut self, ui: &mut Ui, h: f32) {
+        if let Some(t) = self.art("empty") {
+            let s = t.resolution_vec2();
+            ui.vertical_centered(|ui| ui.image((t.id(), vec2(h * s.x / s.y, h))));
+        }
+    }
+    fn game(&self, id: i64) -> Option<&Game> {
+        self.games.iter().find(|g| g.id == id)
+    }
+    /// Steam's own total includes time from before GameHub, so the larger number counts.
+    fn played(&self, g: &Game) -> i64 {
+        self.stats.get(&g.id).map_or(0, |s| s.secs).max(g.steam_minutes * 60)
+    }
+    fn last(&self, g: &Game) -> i64 {
+        self.stats.get(&g.id).map_or(0, |s| s.last).max(g.last_played)
+    }
+
+    fn open(&mut self, id: i64) {
+        self.page = Page::Game(id);
+        self.load_view(id);
+        self.want_banner(id);
+    }
+    fn want_banner(&mut self, id: i64) {
+        if self.banner.0 != id {
+            self.banner = (id, None);
+            if let Some(a) = self.game(id).filter(|g| !g.app_id.is_empty()).map(|g| g.app_id.clone()) {
+                self.bg.run(move || Ev::Banner(id, crate::icons::banner(&a)));
+            }
+        }
+    }
+    fn load_view(&mut self, id: i64) {
+        let s = self.db.sessions(id, 50).unwrap_or_default();
+        self.view = Some(View {
+            sessions: s.into_iter().map(|x| { let m = self.db.session_mates(x.id).unwrap_or_default(); (x, m) }).collect(),
+            stats: self.db.stats(id).unwrap_or_default(), saves: None, looking: false, size: None, add_to: None, mate: String::new(), mins: String::new(),
+        });
+    }
+    fn start_wizard(&mut self, id: i64) {
+        if let Some(g) = self.game(id).cloned() {
+            self.wiz = Some(Wizard::new(g, &self.set));
+            self.page = Page::Uninstall;
+        }
+    }
+
+    fn texture(&self, n: String, p: Pic) -> TextureHandle {
+        self.bg.ctx.load_texture(n, ColorImage::from_rgba_unmultiplied([p.w, p.h], &p.rgba), TextureOptions::LINEAR)
+    }
+
+    fn events(&mut self) {
+        while let Ok(e) = self.rx.try_recv() {
+            match e {
+                Ev::Scan(s) => {
+                    self.scanning = false;
+                    if let Err(e) = self.db.store_scan(&s.games) {
+                        self.say(e, BAD);
+                    }
+                    self.reload();
+                    crate::track::reload();
+                }
+                Ev::Icon(id, p) => {
+                    self.tints.insert(id, p.as_ref().map_or(ACCENT, tint));
+                    let t = p.map(|p| self.texture(format!("i{id}"), p));
+                    self.icons.insert(id, t);
+                }
+                Ev::Banner(id, p) if self.banner.0 == id => self.banner.1 = p.map(|p| self.texture("banner".into(), p)),
+                Ev::Banner(..) => {}
+                Ev::Art(n, p) => {
+                    let t = p.map(|p| self.texture(n.into(), p));
+                    self.art.insert(n, t);
+                }
+                Ev::Setups(v) => {
+                    if !self.ex.chosen && self.ex.running.is_none() {
+                        // The newest download that has not been extracted yet.
+                        self.ex.source = v.iter().find(|s| s.extractable() && !matches!(crate::setups::status(s, &self.games, &self.extracted), Status::Installed(_))).map(|s| s.path.to_string_lossy().into_owned()).unwrap_or_default();
+                    }
+                    if self.picked_setup.as_ref().is_some_and(|p| !v.iter().any(|s| s.path == *p)) {
+                        self.picked_setup = None;
+                    }
+                    self.setups = Some(v);
+                }
+                Ev::SetupSize(p, n) => { self.sizes.insert(p, n); }
+                Ev::SetupGone(n, r) => {
+                    self.deleting = None;
+                    match r {
+                        Ok(_) => self.say(format!("{n} is {}.", if self.set.to_recycle { "in the Recycle Bin" } else { "deleted" }), GOOD),
+                        Err(e) => self.say(format!("{n}: {e}"), BAD),
+                    }
+                    self.find_setups();
+                }
+                Ev::Saves(id, h) => {
+                    if let (Page::Game(x), Some(v)) = (self.page, &mut self.view) {
+                        if x == id {
+                            v.looking = false;
+                            v.saves = Some(h.into_iter().map(|h| (h.grade > Grade::SettingsOnly, h)).collect());
+                        }
+                    }
+                }
+                Ev::Size(id, n) => {
+                    if let (Page::Game(x), Some(v)) = (self.page, &mut self.view) {
+                        if x == id {
+                            v.size = Some(n);
+                        }
+                    }
+                }
+                Ev::BackedUp(r) => {
+                    if let Some(v) = &mut self.view {
+                        v.looking = false;
+                    }
+                    match r {
+                        Ok(t) => self.say(t, GOOD),
+                        Err(t) => self.say(t, BAD),
+                    }
+                }
+                Ev::Extract(m) => match m {
+                    Msg::Log(l) => { diary(&format!("extract: {l}")); self.ex.log.push(l) }
+                    Msg::Progress(n, p) => self.ex.progress = Some((n, p)),
+                    Msg::Done(r) => {
+                        self.ex.running = None;
+                        self.ex.progress = None;
+                        diary(&match &r { Ok(p) => format!("extract: finished in {}", p.display()), Err(Fail::WrongPassword(n)) => format!("extract: wrong or missing password for {n}"), Err(Fail::Cancelled) => "extract: cancelled".into(), Err(Fail::Other(e)) => format!("PROBLEM: extract: {e}") });
+                        if let Ok(p) = &r {
+                            let _ = self.db.add_extracted(self.ex.source.trim(), &p.to_string_lossy());
+                            self.extracted = self.db.extracted();
+                            self.ex.chosen = true;
+                            if self.set.extract_open_done {
+                                let _ = shell_open(&p.to_string_lossy(), "", "");
+                            }
+                            self.scan();
+                        }
+                        self.ex.end = Some(r);
+                    }
+                },
+                Ev::SaveDb(r) => {
+                    self.db_busy = false;
+                    match r {
+                        Ok(n) => self.say(format!("Save locations updated: {n} games."), GOOD),
+                        Err(e) => self.say(e, BAD),
+                    }
+                }
+                Ev::Update(r) => match r {
+                    Ok(None) => {}
+                    Ok(Some(v)) => { diary(&format!("updated to {v}, used from the next start")); self.updated = Some(v); }
+                    // Being offline is normal, so this is only written down.
+                    Err(e) => diary(&format!("update check: {e}")),
+                },
+                Ev::Picked(p, x) => self.picked(p, x),
+                Ev::Wiz(e) => {
+                    if let Some(w) = &mut self.wiz {
+                        w.event(e, &self.db);
+                    }
+                }
+            }
+        }
+    }
+
+    fn picked(&mut self, p: Pick, x: PathBuf) {
+        let t = x.to_string_lossy().into_owned();
+        let add = |v: &mut Vec<String>| if !v.iter().any(|y| norm_path(y) == norm_path(&t)) { v.push(t.clone()) };
+        match p {
+            Pick::Source => { self.choose_source(&x); return }
+            Pick::Dest => self.set.extract_dest = t,
+            Pick::GameDir => { add(&mut self.set.game_dirs); self.scan(); }
+            Pick::SetupDir => { add(&mut self.set.setup_dirs); self.watch = None; }
+            Pick::BackupDir => self.set.backup_dir = t,
+            Pick::GameSetup(id) | Pick::GameSaves(id) => {
+                let col = if matches!(p, Pick::GameSetup(_)) { "setup_dir" } else { "save_dir" };
+                if let Err(e) = self.db.set_text(id, col, &t) {
+                    self.say(e, BAD);
+                }
+                self.reload();
+                if let (Some(w), Some(g)) = (&mut self.wiz, self.games.iter().find(|g| g.id == id)) {
+                    w.game = g.clone();
+                    if col == "save_dir" {
+                        w.find_saves(&self.bg);
+                    }
+                }
+                if col == "save_dir" && self.page == Page::Game(id) {
+                    self.find_saves(id);
+                }
+                return;
+            }
+        }
+        self.save_set();
+    }
+
+    fn choose_source(&mut self, p: &Path) {
+        self.ex.source = crate::setups::first_part(p).to_string_lossy().into_owned();
+        self.ex.chosen = true;
+        self.ex.end = None;
+        self.ex.log.clear();
+    }
+
+    fn find_saves(&mut self, id: i64) {
+        let Some(g) = self.game(id).cloned() else { return };
+        if let Some(v) = &mut self.view {
+            v.looking = true;
+            v.saves = None;
+        }
+        self.bg.run(move || Ev::Saves(id, crate::saves::find(&g)));
+    }
+
+    fn icon(&mut self, id: i64, exe: &str) -> Option<TextureHandle> {
+        if let Some(t) = self.icons.get(&id) {
+            return t.clone();
+        }
+        self.icons.insert(id, None);
+        let _ = self.icon_tx.send((id, exe.to_string()));
+        None
+    }
+
+    fn paint_icon(&mut self, ui: &Ui, r: Rect, g: &Game) {
+        match self.icon(g.id, &g.exe) {
+            Some(t) => { ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE); }
+            None => {
+                ui.painter().rect_filled(r, 12.0, HOVER);
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, g.name.chars().next().unwrap_or('?').to_uppercase(), FontId::proportional(r.height() * 0.5), DIM);
+            }
+        }
+    }
+
+    fn play(&mut self, g: &Game) {
+        crate::track::launching(g.id);
+        match crate::library::launch(g) {
+            Ok(_) => self.say(format!("Starting {}…", g.name), GOOD),
+            Err(e) => self.say(e, BAD),
+        }
+    }
+
+    /// Artwork strip with the game's name. Without artwork it is lit in the icon's colour.
+    fn hero(&mut self, ui: &mut Ui, g: &Game, h: f32, small: &str, line: &str) -> (bool, bool) {
+        self.want_banner(g.id);
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+        let col = self.tints.get(&g.id).copied().unwrap_or(ACCENT);
+        ui.painter().rect_filled(r, 20.0, PANEL);
+        let own = self.banner.1.clone().filter(|_| self.banner.0 == g.id);
+        let art = own.clone().or_else(|| self.art("banner"));
+        let p = ui.painter().with_clip_rect(r.shrink(1.0).intersect(ui.clip_rect()));
+        if let Some(t) = &art {
+            // Fill the strip and crop, never stretch.
+            let s = t.resolution_vec2();
+            let (ra, rb) = (s.x / s.y, r.width() / r.height());
+            let (u, v) = if ra > rb { (rb / ra, 1.0) } else { (1.0, ra / rb) };
+            RectShapeImage::paint(ui, r, t, Rect::from_center_size(pos2(0.5, 0.5), vec2(u, v)));
+            let ink = Color32::from_rgba_unmultiplied(10, 12, 26, 235);
+            shade(&p, Rect::from_min_max(r.min + vec2(20.0, 0.0), pos2(r.left() + r.width() * 0.75, r.bottom())), ink, Color32::TRANSPARENT);
+            p.rect_filled(Rect::from_min_max(r.min, pos2(r.left() + 20.0, r.bottom())), CornerRadius { nw: 20, sw: 20, ne: 0, se: 0 }, ink);
+        }
+        if own.is_none() {
+            glow(&p, pos2(r.right() - 190.0, r.center().y), 200.0, col.gamma_multiply(0.42));
+            self.paint_icon(ui, Rect::from_center_size(pos2(r.right() - 190.0, r.center().y), Vec2::splat(h * 0.58)), g);
+        }
+        ui.painter().rect_stroke(r, 20.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        let play;
+        {
+            // A child that floats on the strip, so what follows still starts below it.
+            let mut c = ui.new_child(UiBuilder::new().max_rect(r.shrink2(vec2(28.0, 20.0))));
+            let ui = &mut c;
+            ui.set_max_width(r.width() * 0.6);
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.label(RichText::new(small).color(WARM).size(13.5));
+            ui.add(Label::new(bold(&g.name, 30.0)).truncate());
+            ui.label(dim(line));
+            ui.add_space(6.0);
+            play = play_button(ui);
+        }
+        (play, resp.clicked() && !play)
+    }
+
+    fn library(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(bold("Library", 24.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_enabled(!self.scanning, Button::new("Refresh")).on_hover_text("Looks for new and removed games once").clicked() {
+                    self.scan();
+                }
+                if self.scanning {
+                    ui.spinner();
+                }
+                let n = |f: &dyn Fn(&&Game) -> bool| self.games.iter().filter(|g| g.installed).filter(f).count();
+                let all = n(&|g| !g.hidden);
+                let hid = n(&|g| g.hidden);
+                let mut stores: Vec<&str> = self.games.iter().filter(|g| g.installed && !g.hidden).map(crate::library::runs_from).collect();
+                stores.sort();
+                stores.dedup();
+                let label = |s: &str, c: usize| match s { "" => format!("All games ({c})"), "hidden" => format!("Hidden ({c})"), "EXE" => format!("Runs from EXE ({c})"), s => format!("{s} ({c})") };
+                let mut opts: Vec<(String, usize)> = vec![(String::new(), all)];
+                opts.extend(stores.iter().map(|s| (s.to_string(), n(&|g| !g.hidden && crate::library::runs_from(g) == *s))));
+                if hid > 0 { opts.push(("hidden".into(), hid)) }
+                if !opts.iter().any(|o| o.0 == self.show) { self.show.clear() }
+                let now = opts.iter().find(|o| o.0 == self.show).map(|o| label(&o.0, o.1)).unwrap_or_default();
+                ComboBox::from_id_salt("sort").width(130.0).selected_text(match self.sort { Sort::Name => "Name", Sort::Recent => "Last played", Sort::Played => "Most played" }).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.sort, Sort::Name, "Name");
+                    ui.selectable_value(&mut self.sort, Sort::Recent, "Last played");
+                    ui.selectable_value(&mut self.sort, Sort::Played, "Most played");
+                });
+                ui.label(dim("Sort by"));
+                ComboBox::from_id_salt("show").width(150.0).selected_text(now).show_ui(ui, |ui| {
+                    for (s, c) in &opts {
+                        if s == "hidden" { ui.separator(); }
+                        ui.selectable_value(&mut self.show, s.clone(), label(s, *c));
+                    }
+                });
+                ui.label(dim("Show"));
+                field(ui, TextEdit::singleline(&mut self.search).hint_text("Search").desired_width(170.0).margin(vec2(10.0, 7.0)));
+            });
+        });
+        let q = norm(&self.search);
+        let mut v: Vec<Game> = self.games.iter().filter(|g| g.installed && (g.hidden == (self.show == "hidden")) && (self.show.is_empty() || self.show == "hidden" || crate::library::runs_from(g) == self.show) && (norm(&g.name).contains(&q) || norm(&g.studio).contains(&q))).cloned().collect();
+        match self.sort {
+            Sort::Name => {}
+            Sort::Recent => v.sort_by_key(|g| -self.last(g)),
+            Sort::Played => v.sort_by_key(|g| -self.played(g)),
+        }
+        ui.add_space(8.0);
+        if self.show == "hidden" {
+        }
+        if v.is_empty() {
+            ui.add_space(24.0);
+            self.robot(ui, 260.0);
+            ui.vertical_centered(|ui| {
+                ui.label(if self.scanning { "Looking for your games…" } else if self.search.is_empty() { "No games found here. Add your game folders in Settings." } else { "No game matches that search." });
+            });
+            return;
+        }
+        // Pick up where you left off.
+        if q.is_empty() && self.show.is_empty() {
+            if let Some(g) = v.iter().filter(|g| self.last(g) > 0).max_by_key(|g| self.last(g)).cloned() {
+                let line = format!("{} played  ·  last on {}", fmt_dur(self.played(&g)), fmt_date(self.last(&g)));
+                ui.allocate_ui(vec2(ui.available_width() - 14.0, 168.0), |ui| {
+                    let (p, o) = self.hero(ui, &g, 168.0, "Jump back in", &line);
+                    if p { self.play(&g) }
+                    if o { self.open(g.id) }
+                });
+                ui.add_space(6.0);
+            }
+        }
+        let gap = 18.0;
+        let w = ui.available_width() - 14.0;
+        let cols = ((w + gap) / (164.0 + gap)).floor().max(1.0) as usize;
+        let cw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let mut go = None;
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        // Only the visible rows are drawn, and only their icons are loaded.
+        ScrollArea::vertical().auto_shrink(false).show_rows(ui, 196.0, v.len().div_ceil(cols), |ui, rows| {
+            let scrolling = fx::auto_scroll(ui);
+            for r in rows {
+                ui.horizontal(|ui| {
+                    for g in v.iter().skip(r * cols).take(cols) {
+                        let (rect, resp) = ui.allocate_exact_size(vec2(cw, 196.0), Sense::click());
+                        let resp = resp.on_hover_text(&g.name).on_hover_cursor(CursorIcon::PointingHand);
+                        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &g.name));
+                        // The icon grows and its light warms up; the tile itself stays put, so nothing is cut off.
+                        let hot = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
+                        let col = self.tints.get(&g.id).copied().unwrap_or(ACCENT);
+                        ui.painter().rect_filled(rect, 16.0, PANEL.lerp_to_gamma(CARD, hot));
+                        let p = ui.painter().with_clip_rect(rect.shrink(1.0).intersect(ui.clip_rect()));
+                        glow(&p, pos2(rect.center().x, rect.top() + 56.0), 88.0, col.gamma_multiply(0.26 + 0.22 * hot));
+                        ui.painter().rect_stroke(rect, 16.0, Stroke::new(1.0 + 0.5 * hot, LINE.lerp_to_gamma(col, 0.75 * hot)), StrokeKind::Inside);
+                        self.paint_icon(ui, Rect::from_center_size(pos2(rect.center().x, rect.top() + 56.0), Vec2::splat(72.0 + 8.0 * hot)), g);
+                        let fade = if g.hidden { DIM } else { TEXT };
+                        let line = |y: f32, t: String, f: FontId, c: Color32| {
+                            let mut j = text::LayoutJob::simple_singleline(t, f, c);
+                            j.wrap = text::TextWrapping::truncate_at_width(cw - 20.0);
+                            let gl = ui.painter().layout_job(j);
+                            ui.painter().galley(pos2(rect.center().x - gl.size().x / 2.0, rect.top() + y), gl, c);
+                        };
+                        line(102.0, g.name.clone(), FontId::new(14.5, FontFamily::Name("bold".into())), fade);
+                        let s = crate::library::runs_from(g);
+                        if g.studio.len() > 1 { line(123.0, g.studio.clone(), FontId::proportional(12.5), Color32::from_rgb(196, 190, 222)); }
+                        line(143.0, if s == "EXE" { "Runs from its EXE".into() } else { format!("Runs from {s}") }, FontId::proportional(12.5), source_color(s));
+                        let p = self.played(g);
+                        let st = self.stats.get(&g.id).and_then(|s| s.avg_launch).map(|m| format!("  ·  starts in {}", fmt_ms(m))).unwrap_or_default();
+                        line(163.0, if p > 0 { format!("{}{st}", fmt_dur(p)) } else { "Not played yet".into() }, FontId::proportional(12.5), if p > 0 { WARM } else { DIM });
+                        if resp.clicked() && !scrolling {
+                            go = Some(g.id);
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(id) = go {
+            self.open(id);
+        }
+    }
+
+    fn game_page(&mut self, ui: &mut Ui, id: i64) {
+        let Some(g) = self.game(id).cloned() else { self.page = Page::Library; return };
+        if ui.button("‹  Library").clicked() {
+            self.page = Page::Library;
+        }
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            fx::auto_scroll(ui);
+            ui.set_width(ui.available_width() - 14.0);
+            let src = crate::library::runs_from(&g);
+            let l = self.last(&g);
+            let line = if l > 0 { format!("{} played  ·  last on {}", fmt_dur(self.played(&g)), fmt_date(l)) } else { "Not played yet".into() };
+            if self.hero(ui, &g, 196.0, &format!("{}{}", if g.studio.len() > 1 { format!("{}  ·  ", g.studio) } else { String::new() }, if src == "EXE" { "runs from its EXE".into() } else { format!("runs from {src}") }), &line).0 {
+                self.play(&g);
+            }
+            let mut act = 0;
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Back up saves").clicked() { act = 2 }
+                if ui.button("Open folder").clicked() { act = 3 }
+                if ui.button(if g.hidden { "Show in library" } else { "Hide from library" }).clicked() { act = 4 }
+                if ui.button(RichText::new("Uninstall…").color(BAD)).clicked() { act = 5 }
+            });
+            match act {
+                2 => self.find_saves(id),
+                3 => { let _ = shell_open(&g.install_dir, "", ""); }
+                4 => { let _ = self.db.set_hidden(id, !g.hidden); self.reload(); }
+                5 => { self.start_wizard(id); return }
+                _ => {}
+            }
+            let Some(mut v) = self.view.take() else { return };
+            self.save_box(ui, &g, &mut v);
+            ui.columns(4, |c| {
+                let steam = g.steam_minutes * 60 > v.stats.secs;
+                tile(&mut c[0], &fmt_dur(self.played(&g)), &if steam { format!("played, by {}'s count", g.source) } else { "played".into() });
+                tile(&mut c[1], &v.stats.sessions.to_string(), "sessions recorded here");
+                tile(&mut c[2], &v.stats.avg_launch.map(fmt_ms).unwrap_or("–".into()), "average start time");
+                let l = self.last(&g);
+                tile(&mut c[3], &if l > 0 { fmt_date(l) } else { "–".into() }, "last played");
+            });
+            card(ui, |ui| {
+                ui.label(bold("Sessions", 17.0));
+                if v.sessions.is_empty() {
+                    ui.label(dim("Nothing recorded yet."));
+                }
+                let mut again = false;
+                for (s, m) in &v.sessions {
+                    ui.horizontal_wrapped(|ui| {
+                        cell(ui, 150.0, fmt_datetime(s.start));
+                        cell(ui, 90.0, RichText::new(fmt_dur(s.secs)).color(WARM)).on_hover_text("From starting the game to closing it");
+                        let away = s.front.map(|f| (s.secs - f).max(0));
+                        cell(ui, 160.0, dim(match away { Some(a) if a >= 60 => format!("{} in background", fmt_dur(a)), Some(_) => "in front all along".into(), None => String::new() })).on_hover_text("Time spent in another window while the game was still running");
+                        cell(ui, 140.0, dim(s.launch_ms.map(|x| format!("started in {}", fmt_ms(x))).unwrap_or("start time unknown".into())));
+                        let with: Vec<String> = m.iter().map(|(n, t)| match t { Some(t) if *t >= 1.0 => format!("{n} ({})", fmt_dur((*t * 60.0) as i64)), _ => n.clone() }).collect();
+                        if !with.is_empty() {
+                            ui.label(format!("with {}", with.join(", ")));
+                        }
+                        if ui.small_button("+ friend").clicked() {
+                            v.add_to = if v.add_to == Some(s.id) { None } else { Some(s.id) };
+                            v.mins = (s.secs / 60).to_string();
+                        }
+                    });
+                    if v.add_to == Some(s.id) {
+                        ui.horizontal(|ui| {
+                            ui.label("Friend");
+                            field(ui, TextEdit::singleline(&mut v.mate).desired_width(160.0));
+                            ui.label("Minutes together");
+                            field(ui, TextEdit::singleline(&mut v.mins).desired_width(60.0));
+                            let ok = !v.mate.trim().is_empty() && v.mins.trim().parse::<f64>().is_ok_and(|m| (0.0..100_000.0).contains(&m));
+                            if primary(ui, ok, "Add") {
+                                let _ = self.db.set_mate(s.id, v.mate.trim(), v.mins.trim().parse().unwrap_or(0.0));
+                                again = true;
+                            }
+                        });
+                        for n in self.db.known_mates().unwrap_or_default().chunks(8).take(1) {
+                            ui.horizontal_wrapped(|ui| for n in n { if ui.small_button(n).clicked() { v.mate = n.clone(); } });
+                        }
+                    }
+                }
+                if again {
+                    let (saves, size) = (v.saves.take(), v.size);
+                    self.load_view(id);
+                    v = self.view.take().unwrap();
+                    v.saves = saves;
+                    v.size = size;
+                }
+            });
+            card(ui, |ui| {
+                ui.label(bold("Folders", 17.0));
+                let none = |s: &str, d: &str| if s.is_empty() { d.to_string() } else { s.to_string() };
+                Grid::new("f").num_columns(3).spacing([16.0, 8.0]).show(ui, |ui| {
+                    ui.label(dim("Game"));
+                    ui.label(&g.install_dir);
+                    match v.size {
+                        Some(n) => { ui.label(fmt_bytes(n)); }
+                        None => if ui.small_button("Work out size").clicked() {
+                            let d = g.install_dir.clone();
+                            self.bg.run(move || Ev::Size(id, dir_size(Path::new(&d)).0));
+                        }
+                    }
+                    ui.end_row();
+                    ui.label(dim("Setup"));
+                    ui.label(none(&g.setup_dir, "Looked up by name when you uninstall"));
+                    if ui.small_button("Choose…").clicked() { self.bg.pick(Pick::GameSetup(id), false) }
+                    ui.end_row();
+                    ui.label(dim("Saves"));
+                    ui.label(none(&g.save_dir, "Found automatically"));
+                    if ui.small_button("Choose…").clicked() { self.bg.pick(Pick::GameSaves(id), false) }
+                    ui.end_row();
+                });
+            });
+            self.view = Some(v);
+        });
+    }
+
+    fn save_box(&mut self, ui: &mut Ui, g: &Game, v: &mut View) {
+        if v.looking {
+            busy(ui, "Working on the saves…");
+        }
+        let Some(h) = &mut v.saves else { return };
+        let mut close = false;
+        let mut start = false;
+        card(ui, |ui| {
+            ui.label(bold("Back up saves", 17.0));
+            if !h.iter().any(|x| x.1.grade > Grade::SettingsOnly) {
+                note(ui, WARN, "GameHub couldn't find save files for this game. It may not have saved yet, keep its saves online, or use an unusual folder. If you know the folder, choose it below.");
+            }
+            for (t, x) in h.iter_mut() {
+                hit_row(ui, Some(t), x);
+            }
+            ui.horizontal(|ui| {
+                let on = h.iter().any(|x| x.0) && !v.looking;
+                start = primary(ui, on && !self.set.backup_dir.is_empty(), "Back up ticked items");
+                if ui.button("Choose the save folder…").clicked() { self.bg.pick(Pick::GameSaves(g.id), false) }
+                close = ui.button("Close").clicked();
+            });
+            ui.label(dim(if self.set.backup_dir.is_empty() { "Choose a save backup folder in Settings first.".into() } else { format!("Goes to {}\\{}, in a new folder with today's date.", self.set.backup_dir, safe_name(&g.name)) }));
+        });
+        if start {
+            let (g, root) = (g.clone(), self.set.backup_dir.clone());
+            let hs: Vec<Hit> = h.iter().filter(|x| x.0).map(|x| x.1.clone()).collect();
+            v.looking = true;
+            close = true;
+            self.bg.run(move || Ev::BackedUp(crate::saves::backup(&g, &hs, &root).map(|b| format!("Backed up {} files ({}) to {}", b.files, fmt_bytes(b.bytes), b.dir.display()))));
+        }
+        if close {
+            v.saves = None;
+        }
+    }
+
+    fn dashboard(&mut self, ui: &mut Ui) {
+        let mut days = self.dash.as_ref().map_or(30, |d| d.days);
+        ui.horizontal(|ui| {
+            ui.label(bold("Dashboard", 24.0));
+            ui.add_space(12.0);
+            for (d, n) in [(7, "7 days"), (30, "30 days"), (365, "Year"), (0, "All time")] {
+                ui.selectable_value(&mut days, d, n);
+            }
+        });
+        if self.dash.as_ref().is_none_or(|d| d.days != days) {
+            let since = if days == 0 { 0 } else { now() - days * 86400 };
+            self.dash = Some(Dash {
+                days, totals: self.db.totals(since).unwrap_or_default(), per_day: self.db.per_day(if days == 7 { 7 } else { 30 }).unwrap_or_default(),
+                year: self.db.per_day(126).unwrap_or_default(), split: self.db.front_split(since),
+                mates: self.db.mates(since).unwrap_or_default(), first: self.db.first_session(),
+            });
+        }
+        let d = self.dash.take().unwrap();
+        let t = fx::clock(ui.ctx(), self.set.motion);
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            fx::auto_scroll(ui);
+            ui.set_width(ui.available_width() - 14.0);
+            ui.spacing_mut().item_spacing.y = 12.0;
+            let ever: i64 = self.games.iter().map(|g| self.played(g)).sum();
+            // Days in a row up to today; today may still be empty.
+            let mut back = d.year.iter().rev().peekable();
+            if back.peek().is_some_and(|x| x.1 == 0) { back.next(); }
+            let streak = back.take_while(|x| x.1 > 0).count() as i64;
+            fx::player_card(ui, ever, streak, t);
+            let starts: Vec<(i64, i64)> = d.totals.iter().filter_map(|t| t.3.map(|m| (m, t.2))).collect();
+            let n: i64 = starts.iter().map(|x| x.1).sum();
+            ui.columns(4, |c| {
+                fx::neon_tile(&mut c[0], fx::CYAN, &fmt_dur(d.totals.iter().map(|t| t.1).sum()), "played");
+                fx::neon_tile(&mut c[1], fx::PINK, &d.totals.iter().map(|t| t.2).sum::<i64>().to_string(), "sessions");
+                fx::neon_tile(&mut c[2], WARM, &d.totals.len().to_string(), "different games");
+                fx::neon_tile(&mut c[3], fx::VIOLET, &if n > 0 { fmt_ms(starts.iter().map(|x| x.0 * x.1).sum::<i64>() / n) } else { "–".into() }, "average start time");
+            });
+            let mut line = match d.first {
+                Some(f) => format!("Since {}.", fmt_date(f)),
+                None => String::new(),
+            };
+            if d.split.0 > 0 {
+                line += &format!(" Game in front: {}. In the background: {}.", fmt_dur(d.split.0), fmt_dur(d.split.1));
+            }
+            ui.label(dim(line));
+            ui.columns(2, |c| {
+                card(&mut c[0], |ui| {
+                    fx::heading(ui, fx::CYAN, if d.per_day.len() == 7 { "Hours per day, last 7 days" } else { "Hours per day, last 30 days" });
+                    day_chart(ui, &d.per_day);
+                });
+                card(&mut c[1], |ui| {
+                    fx::heading(ui, fx::VIOLET, "Last 18 weeks");
+                    fx::heat(ui, &d.year);
+                });
+            });
+            card(ui, |ui| {
+                fx::heading(ui, WARM, "Most played");
+                if d.totals.is_empty() {
+                    ui.label(dim("No sessions in this period yet."));
+                }
+                let max = d.totals.first().map_or(1, |t| t.1.max(1));
+                for t in d.totals.iter().take(25) {
+                    let g = self.games.iter().find(|g| g.name.eq_ignore_ascii_case(&t.0)).cloned();
+                    self.bar_row(ui, g.as_ref(), &t.0, t.1, max, &format!("{}  ·  {} session{}{}", fmt_dur(t.1), t.2, if t.2 == 1 { "" } else { "s" }, t.3.map(|m| format!("  ·  starts in {}", fmt_ms(m))).unwrap_or_default()));
+                }
+            });
+            card(ui, |ui| {
+                fx::heading(ui, fx::PINK, "Played with");
+                if d.mates.is_empty() {
+                    ui.label(dim("Nobody logged yet."));
+                }
+                Grid::new("m").num_columns(4).striped(true).spacing([24.0, 8.0]).show(ui, |ui| {
+                    for m in d.mates.iter().take(60) {
+                        ui.label(&m.name);
+                        ui.label(&m.game);
+                        ui.label(if m.minutes >= 1.0 { format!("{} together", fmt_dur((m.minutes * 60.0) as i64)) } else { "length unknown".into() });
+                        ui.label(dim(format!("{} session{}, last {}", m.sessions, if m.sessions == 1 { "" } else { "s" }, fmt_date(m.last))));
+                        ui.end_row();
+                    }
+                });
+            });
+            let mut st: Vec<Game> = self.games.iter().filter(|g| g.steam_minutes > 0 && !g.hidden).cloned().collect();
+            if (days == 0 || d.totals.is_empty()) && !st.is_empty() {
+                st.sort_by_key(|g| -g.steam_minutes);
+                card(ui, |ui| {
+                    fx::heading(ui, ACCENT, "All-time play time");
+                    for g in st.iter().take(25) {
+                        self.bar_row(ui, Some(g), &g.name, g.steam_minutes, st[0].steam_minutes, &fmt_dur(g.steam_minutes * 60));
+                    }
+                });
+            }
+        });
+        if self.dash.is_none() { self.dash = Some(d) }
+    }
+
+    fn bar_row(&mut self, ui: &mut Ui, g: Option<&Game>, name: &str, v: i64, max: i64, text: &str) {
+        ui.horizontal(|ui| {
+            let (i, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+            if let Some(g) = g { self.paint_icon(ui, i, g) }
+            cell(ui, 200.0, name).on_hover_text(name);
+            let w = (ui.available_width() - 290.0).max(60.0);
+            let (r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+            let col = g.and_then(|g| self.tints.get(&g.id)).copied().unwrap_or(ACCENT);
+            let b = Rect::from_min_size(r.left_top() + vec2(0.0, 7.0), vec2((w * v as f32 / max as f32).max(4.0), 10.0));
+            ui.painter().rect_filled(Rect::from_min_size(b.min, vec2(w, 10.0)), 3.0, BG.gamma_multiply(0.7));
+            fx::blend(ui.painter(), b, col.gamma_multiply(0.55), col, false);
+            glow(ui.painter(), b.right_center(), 16.0, col.gamma_multiply(0.5));
+            ui.label(dim(text));
+        });
+    }
+
+    /// One line in the list of downloads. Used by Extract & Merge and by Game Setups.
+    fn setup_row(&self, ui: &mut Ui, s: &Setup, on: bool, enabled: bool) -> bool {
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), if enabled { Sense::click() } else { Sense::hover() });
+        resp.widget_info(|| WidgetInfo::selected(Role::Button, enabled, on, &s.name));
+        if !ui.is_rect_visible(r) { return false }
+        let hot = enabled && (resp.hovered() || resp.has_focus());
+        let p = ui.painter();
+        p.rect_filled(r, 10.0, if on { Color32::from_rgb(48, 60, 122) } else if hot { HOVER } else { CARD.gamma_multiply(0.45) });
+        if on { p.rect_stroke(r, 10.0, Stroke::new(1.3, ACCENT), StrokeKind::Inside); }
+        let line = |x: f32, y: f32, w: f32, t: String, f: FontId, c: Color32| {
+            let mut j = text::LayoutJob::simple_singleline(t, f, c);
+            j.wrap = text::TextWrapping::truncate_at_width(w);
+            let g = p.layout_job(j);
+            p.galley(pos2(x, r.top() + y), g, c);
+        };
+        let (st, c) = self.setup_status(s);
+        let bold = FontId::new(14.5, FontFamily::Name("bold".into()));
+        line(r.left() + 14.0, 7.0, r.width() - 240.0, s.name.clone(), bold, if enabled { TEXT } else { DIM });
+        line(r.left() + 14.0, 28.0, r.width() - 240.0, st, FontId::proportional(12.5), c);
+        let size = s.bytes.or_else(|| self.sizes.get(&s.path).copied()).map(fmt_bytes);
+        p.text(pos2(r.right() - 14.0, r.top() + 8.0), Align2::RIGHT_TOP, size.unwrap_or("Folder".into()), FontId::proportional(13.5), TEXT);
+        p.text(pos2(r.right() - 14.0, r.top() + 28.0), Align2::RIGHT_TOP, if s.when > 0 { fmt_date(s.when) } else { String::new() }, FontId::proportional(12.5), DIM);
+        resp.on_hover_text(s.path.to_string_lossy()).clicked()
+    }
+
+    fn setup_status(&self, s: &Setup) -> (String, Color32) {
+        if s.kind == Kind::Unfinished {
+            return ("Not finished downloading".into(), WARN);
+        }
+        match crate::setups::status(s, &self.games, &self.extracted) {
+            Status::Installed(n) => (format!("Installed as {n}"), GOOD),
+            Status::Similar(n) => (format!("Similar game installed: {n}"), WARN),
+            Status::Before(n) => (format!("{n} was installed before, not now"), DIM),
+            Status::Never if s.kind == Kind::Other => ("No setup or archive found inside".into(), DIM),
+            Status::Never => ("Not installed".into(), fx::CYAN),
+        }
+    }
+
+    fn extract_page(&mut self, ui: &mut Ui) {
+        ui.label(bold("Extract & Merge", 24.0));
+        let run = self.ex.running.is_some();
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            fx::auto_scroll(ui);
+            ui.set_width(ui.available_width() - 14.0);
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(bold("Your downloads, newest first", 17.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add_enabled(!run, Button::new("Browse…")).on_hover_text("For a download somewhere else. Pick any of its archives; split parts are found by themselves. You can also drop a file or a folder on this window.").clicked() { self.bg.pick(Pick::Source, true) }
+                    });
+                });
+                let v: Vec<Setup> = self.setups.iter().flatten().filter(|s| s.extractable() || s.kind == Kind::Unfinished).cloned().collect();
+                if self.set.setup_dirs.is_empty() {
+                    ui.label(dim("Add your download folder under Settings, Setup folders."));
+                } else if self.setups.is_none() {
+                    busy(ui, "Looking…");
+                } else if v.is_empty() {
+                    self.robot(ui, 170.0);
+                    ui.vertical_centered(|ui| ui.label(dim("No downloads here yet.")));
+                }
+                let mut pick = None;
+                ScrollArea::vertical().id_salt("dl").max_height(280.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    for s in &v {
+                        let on = norm_path(&self.ex.source) == np(&s.path);
+                        if self.setup_row(ui, s, on, !run && s.extractable()) { pick = Some(s.path.clone()) }
+                    }
+                });
+                if let Some(p) = pick { self.choose_source(&p) }
+                if !self.ex.source.is_empty() && !v.iter().any(|s| np(&s.path) == norm_path(&self.ex.source)) {
+                    ui.label(format!("Chosen: {}", self.ex.source));
+                }
+            });
+            let pic = self.art("extract");
+            card(ui, |ui| {
+                if let Some(t) = pic.filter(|_| ui.available_width() > 760.0) {
+                    let s = t.resolution_vec2();
+                    let c = pos2(ui.max_rect().right() - 100.0, ui.cursor().top() + 84.0);
+                    ui.painter().image(t.id(), Rect::from_center_size(c, vec2(168.0 * s.x / s.y, 168.0)), Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+                }
+                ui.add_enabled_ui(!run, |ui| {
+                    Grid::new("exo").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                        ui.label("Password");
+                        ui.horizontal(|ui| {
+                            field(ui, TextEdit::singleline(&mut self.ex.pw).password(true).desired_width(280.0).margin(vec2(10.0, 7.0)));
+                            ui.checkbox(&mut self.ex.remember, "Remember it").on_hover_text("Stored encrypted; only your Windows account on this PC can read it");
+                        });
+                        ui.end_row();
+                        ui.label("Put the game in");
+                        ui.horizontal(|ui| {
+                            field(ui, TextEdit::singleline(&mut self.set.extract_dest).desired_width(280.0).margin(vec2(10.0, 7.0)));
+                            if ui.button("Change…").clicked() { self.bg.pick(Pick::Dest, false) }
+                        });
+                        ui.end_row();
+                    });
+                    ui.checkbox(&mut self.set.extract_open_done, "Open the game folder when done");
+                });
+                ui.add_space(4.0);
+                if let Some(c) = &self.ex.running {
+                    if ui.button("Cancel").clicked() {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                } else if primary(ui, !self.ex.source.trim().is_empty() && !self.set.extract_dest.trim().is_empty(), "Extract and merge") {
+                    self.start_extract();
+                }
+            });
+            if let Some((n, p)) = &self.ex.progress {
+                ui.label(n);
+                ui.add(ProgressBar::new(*p as f32 / 100.0).show_percentage().fill(ACCENT));
+            } else if run {
+                busy(ui, "Working…");
+            }
+            match &self.ex.end {
+                Some(Ok(p)) => {
+                    note(ui, GOOD, &format!("Done. The game is in {}", p.display()));
+                    if ui.button("Open folder").clicked() { let _ = shell_open(&p.to_string_lossy(), "", ""); }
+                }
+                Some(Err(Fail::WrongPassword(n))) => note(ui, WARN, &format!("That password doesn't open {n}. Correct it above and try again.")),
+                Some(Err(Fail::Cancelled)) => note(ui, WARN, "Cancelled."),
+                Some(Err(Fail::Other(e))) => note(ui, BAD, e),
+                None => {}
+            }
+            for l in &self.ex.log {
+                ui.label(dim(l));
+            }
+        });
+    }
+
+    fn setups_page(&mut self, ui: &mut Ui) {
+        let v = self.setups.clone().unwrap_or_default();
+        let known: u64 = v.iter().filter_map(|s| s.bytes.or_else(|| self.sizes.get(&s.path).copied())).sum();
+        ui.label(bold("Game Setups", 24.0));
+        ui.label(dim(format!("{} items in {}.{}", v.len(), if self.set.setup_dirs.is_empty() { "no folder yet (add one in Settings)".into() } else { self.set.setup_dirs.join(" and ") }, if known > 0 { format!(" Measured so far: {}.", fmt_bytes(known)) } else { String::new() })));
+        if self.setups.is_none() && !self.set.setup_dirs.is_empty() {
+            busy(ui, "Looking…");
+        }
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let scrolling = fx::auto_scroll(ui);
+            ui.set_width(ui.available_width() - 14.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for s in &v {
+                let on = self.picked_setup.as_ref() == Some(&s.path);
+                if self.setup_row(ui, s, on, true) && !scrolling && self.deleting.is_none() {
+                    self.picked_setup = if on { None } else { Some(s.path.clone()) };
+                    if !on && s.bytes.is_none() && !self.sizes.contains_key(&s.path) {
+                        let p = s.path.clone();
+                        self.bg.run(move || { let n = dir_size(&p).0; Ev::SetupSize(p, n) });
+                    }
+                }
+                if on { self.setup_box(ui, s) }
+            }
+        });
+    }
+
+    fn setup_box(&mut self, ui: &mut Ui, s: &Setup) {
+        card(ui, |ui| {
+            let size = s.bytes.or_else(|| self.sizes.get(&s.path).copied());
+            let (c, t) = match (s.kind, crate::setups::status(s, &self.games, &self.extracted)) {
+                (Kind::Unfinished, _) => (WARN, "This download isn't finished. If it is still running, stop it in your download program first.".to_string()),
+                (Kind::Other, Status::Never) => (WARN, "GameHub found no setup or archive in here, so it may not be a game setup. Open it and check before deleting.".into()),
+                (_, Status::Installed(n)) => (GOOD, format!("{n} is installed. Deleting this setup doesn't touch the installed game; you would only need to download it again to reinstall.")),
+                (_, Status::Similar(n)) => (WARN, format!("{n} is installed and has a similar name, but GameHub can't tell if it came from this setup. Please check.")),
+                (_, Status::Before(n)) => (WARN, format!("{n} was installed before, but isn't now. Without this setup you would have to download it again.")),
+                (_, Status::Never) => (WARN, "No installed game matches this, so it looks like you never installed it. Deleting it means downloading it again if you want to play.".into()),
+            };
+            note(ui, c, &t);
+            if self.deleting.as_ref() == Some(&s.path) {
+                busy(ui, "Deleting…");
+                return;
+            }
+            let in_use = self.ex.running.is_some() && norm_path(&self.ex.source) == np(&s.path);
+            ui.horizontal(|ui| {
+                let n = format!("{}{}", if self.set.to_recycle { "Delete" } else { "Delete for good" }, size.map(|b| format!(" ({})", fmt_bytes(b))).unwrap_or_default());
+                if danger(ui, !in_use, &n) {
+                    self.deleting = Some(s.path.clone());
+                    let mut keep: Vec<String> = self.games.iter().filter(|g| g.installed).map(|g| g.install_dir.clone()).collect();
+                    keep.extend(self.set.game_dirs.iter().cloned());
+                    keep.extend([self.set.backup_dir.clone(), self.set.extract_dest.clone(), crate::config::app_dir().to_string_lossy().into_owned(), data_dir().to_string_lossy().into_owned()]);
+                    let (s, d, r) = (s.clone(), self.set.setup_dirs.clone(), self.set.to_recycle);
+                    self.bg.run(move || { let x = crate::setups::delete(&s, &d, &keep, r); Ev::SetupGone(s.name, x) });
+                }
+                if ui.checkbox(&mut self.set.to_recycle, "To the Recycle Bin").on_hover_text("Off: deleted at once and can't be undone. On: the space is free after you empty the bin.").changed() { self.save_set() }
+                if ui.button("Open").clicked() {
+                    let d = if s.path.is_dir() { s.path.as_path() } else { s.path.parent().unwrap_or(&s.path) };
+                    let _ = shell_open(&d.to_string_lossy(), "", "");
+                }
+                if s.extractable() && ui.button("Extract & Merge").clicked() && self.ex.running.is_none() {
+                    self.choose_source(&s.path);
+                    self.page = Page::Extract;
+                }
+                if size.is_none() { ui.spinner(); }
+            });
+            if in_use { ui.label(dim("Being extracted right now.")); }
+        });
+    }
+
+    fn web(&mut self, url: &str) {
+        diary(&format!("link: {url}"));
+        match shell_open(url, "", "") {
+            Ok(_) => self.say("Opened in your browser.", GOOD),
+            Err(e) => self.say(e, BAD),
+        }
+    }
+
+    fn start_extract(&mut self) {
+        let c = Arc::new(AtomicBool::new(false));
+        self.set.extract_pw = if self.ex.remember { protect(&self.ex.pw).unwrap_or_default() } else { String::new() };
+        self.save_set();
+        self.ex.running = Some(c.clone());
+        diary(&format!("extract: started {}", self.ex.source));
+        self.ex.log.clear();
+        self.ex.end = None;
+        let j = Job { source: self.ex.source.trim().trim_matches('"').into(), dest_root: self.set.extract_dest.trim().trim_matches('"').into(), password: self.ex.pw.clone(), name_from_folder: self.set.extract_name_from_folder };
+        let b = self.bg.clone();
+        std::thread::spawn(move || {
+            let b2 = b.clone();
+            let r = crate::extract::run(&j, &c, &move |m| b2.send(Ev::Extract(m)));
+            b.send(Ev::Extract(Msg::Done(r)));
+        });
+    }
+
+    fn settings_page(&mut self, ui: &mut Ui) {
+        ui.label(bold("Settings", 24.0));
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            fx::auto_scroll(ui);
+            ui.set_width(ui.available_width() - 14.0);
+            card(ui, |ui| {
+                ui.label(bold("Recording play time", 17.0));
+                let mut a = self.autostart;
+                if ui.checkbox(&mut a, "Start with Windows").on_hover_text("Play time is recorded by the small GameHub icon next to the clock, even when this window is closed.").changed() {
+                    match crate::track::set_autostart(a) {
+                        Ok(_) => self.autostart = a,
+                        Err(e) => self.say(e, BAD),
+                    }
+                }
+            });
+            card(ui, |ui| {
+                ui.label(bold("Look", 17.0));
+                if ui.checkbox(&mut self.set.motion, "Slowly moving lights in the background").changed() { self.save_set() }
+            });
+            let mut changed = false;
+            let mut rescan = false;
+            for (t, d, p) in [("Game folders", "For games that aren't from a store. Each folder inside counts as one game.", Pick::GameDir), ("Setup folders", "Where your game downloads land.", Pick::SetupDir)] {
+                card(ui, |ui| {
+                    ui.label(bold(t, 17.0));
+                    ui.label(dim(d));
+                    let v = if p == Pick::GameDir { &mut self.set.game_dirs } else { &mut self.set.setup_dirs };
+                    let n = v.len();
+                    v.retain(|x| ui.horizontal(|ui| {
+                        let r = ui.small_button("Remove").on_hover_text("Only takes it off this list").clicked();
+                        ui.label(x);
+                        !r
+                    }).inner);
+                    if v.len() != n {
+                        changed = true;
+                        self.watch = None;
+                        rescan |= p == Pick::GameDir;
+                    }
+                    if ui.button("Add folder…").clicked() { self.bg.pick(p, false) }
+                });
+            }
+            if changed {
+                self.save_set();
+            }
+            if rescan {
+                self.scan();
+            }
+            card(ui, |ui| {
+                ui.label(bold("Save backups", 17.0));
+                ui.horizontal(|ui| {
+                    if ui.button("Choose…").clicked() { self.bg.pick(Pick::BackupDir, false) }
+                    ui.label(if self.set.backup_dir.is_empty() { "No folder chosen" } else { &self.set.backup_dir });
+                });
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.db_busy, Button::new("Update the save location list")).on_hover_text("Downloads the newest list of where games keep their saves (about 18 MB).").clicked() {
+                        self.db_busy = true;
+                        self.bg.run(|| Ev::SaveDb(crate::savedb::update()));
+                    }
+                    if self.db_busy { ui.spinner(); }
+                    if ui.link("What is this?").clicked() { self.web("https://github.com/mtkennerly/ludusavi-manifest") }
+                });
+            });
+            card(ui, |ui| {
+                ui.label(bold("Time played with friends (Steam only)", 17.0));
+                ui.label(dim("Add your own free Steam key to see how long you played together."));
+                ui.horizontal(|ui| {
+                    if self.set.steam_key.is_empty() {
+                        field(ui, TextEdit::singleline(&mut self.key_box).password(true).hint_text("Steam Web API key").desired_width(300.0).margin(vec2(10.0, 7.0)));
+                        let k = self.key_box.trim().to_string();
+                        if primary(ui, k.len() == 32 && k.chars().all(|c| c.is_ascii_hexdigit()), "Save") {
+                            self.set.steam_key = protect(&k).unwrap_or_default();
+                            self.key_box.clear();
+                            self.save_set();
+                        }
+                        if ui.button("Get a key from Steam").on_hover_text("Opens steamcommunity.com/dev/apikey in your browser").clicked() { self.web("https://steamcommunity.com/dev/apikey") }
+                    } else {
+                        ui.label(RichText::new("Key saved, encrypted for your Windows account.").color(GOOD));
+                        if ui.button("Remove").clicked() {
+                            self.set.steam_key.clear();
+                            self.save_set();
+                        }
+                    }
+                });
+            });
+            card(ui, |ui| {
+                ui.label(bold(concat!("GameHub ", env!("CARGO_PKG_VERSION")), 17.0));
+                ui.horizontal(|ui| {
+                    if ui.button("Open data folder").clicked() { let _ = shell_open(&data_dir().to_string_lossy(), "", ""); }
+                    if ui.button("Quit completely").on_hover_text("Also removes the icon by the clock, so play time is no longer recorded").clicked() {
+                        crate::track::quit();
+                        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                    }
+                });
+            });
+        });
+    }
+}
+
+/// Painting helper for a cropped image with rounded corners.
+struct RectShapeImage;
+impl RectShapeImage {
+    fn paint(ui: &Ui, r: Rect, t: &TextureHandle, uv: Rect) {
+        ui.painter().add(epaint::RectShape::filled(r, 20.0, Color32::WHITE).with_texture(t.id(), uv));
+    }
+}
+
+fn tile(ui: &mut Ui, big: &str, small: &str) {
+    card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.add(Label::new(bold(big, 25.0)).truncate());
+        ui.add(Label::new(dim(small)).truncate());
+    });
+}
+
+fn day_chart(ui: &mut Ui, d: &[(i64, i64)]) {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 170.0), Sense::hover());
+    let plot = Rect::from_min_max(r.min + vec2(34.0, 8.0), r.max - vec2(0.0, 22.0));
+    let top = d.iter().map(|x| x.1).max().unwrap_or(0) as f32 / 3600.0;
+    let step = [1.0, 2.0, 4.0, 6.0].into_iter().find(|s| top <= s * 4.0).unwrap_or(6.0);
+    let max = ((top / step).ceil() * step).max(step);
+    let p = ui.painter();
+    let f = FontId::proportional(12.0);
+    let mut h = 0.0;
+    while h <= max {
+        let y = plot.bottom() - plot.height() * h / max;
+        p.hline(plot.x_range(), y, Stroke::new(1.0, if h == 0.0 { DIM.gamma_multiply(0.6) } else { LINE.gamma_multiply(0.6) }));
+        p.text(pos2(plot.left() - 8.0, y), Align2::RIGHT_CENTER, format!("{h:.0}h"), f.clone(), DIM);
+        h += step;
+    }
+    let w = plot.width() / d.len().max(1) as f32;
+    let bw = (w - 4.0).min(24.0);
+    let hot = resp.hover_pos().map(|p| ((p.x - plot.left()) / w) as usize);
+    for (i, (day, s)) in d.iter().enumerate() {
+        let x = plot.left() + w * (i as f32 + 0.5);
+        if *s > 0 {
+            let hh = (plot.height() * (*s as f32 / 3600.0) / max).max(2.0);
+            p.rect_filled(Rect::from_min_max(pos2(x - bw / 2.0, plot.bottom() - hh), pos2(x + bw / 2.0, plot.bottom())), CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, if hot == Some(i) { Color32::WHITE } else { fx::CYAN });
+            let bar = Rect::from_min_max(pos2(x - bw / 2.0, plot.bottom() - hh + 3.0_f32.min(hh / 2.0)), pos2(x + bw / 2.0, plot.bottom()));
+            fx::blend(p, bar, fx::VIOLET, if hot == Some(i) { Color32::WHITE } else { fx::CYAN }, true);
+        }
+        if d.len() <= 7 || (d.len() - 1 - i) % 7 == 0 {
+            let t = local_time(*day + 43200);
+            p.text(pos2(x, plot.bottom() + 6.0), Align2::CENTER_TOP, format!("{}/{}", t.wDay, t.wMonth), f.clone(), DIM);
+        }
+    }
+    if let Some((day, s)) = hot.and_then(|i| d.get(i)) {
+        resp.on_hover_text_at_pointer(format!("{}: {}", fmt_date(*day + 43200), if *s > 0 { fmt_dur(*s) } else { "nothing".into() }));
+    }
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        BG.to_normalized_gamma_f32()
+    }
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.events();
+        // Test hook: save a picture of the window to this file, then close.
+        if let Ok(f) = std::env::var("GAMEHUB_SHOT") {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ctx.request_repaint();
+            if ctx.input(|i| i.time) > if std::env::var("GAMEHUB_STEP").is_ok() { 8.0 } else { 3.5 } {
+                ONCE.call_once(|| {
+                    let c = ctx.clone();
+                    ctx.request_screenshot(move |i| {
+                        let b: Vec<u8> = i.pixels().iter().flat_map(|p| p.to_array()).collect();
+                        let _ = image::save_buffer(f, &b, i.resolution()[0] as u32, i.resolution()[1] as u32, image::ExtendedColorType::Rgba8);
+                        c.send_viewport_cmd(ViewportCommand::Close);
+                    });
+                });
+            }
+        }
+        self.watch_setups();
+        let (focus, close, drop) = ctx.input(|i| (i.focused, i.viewport().close_requested(), i.raw.dropped_files.first().map(|f| f.path().to_path_buf())));
+        // Back from a game: show the session that just ended. Reads GameHub's own small file only.
+        if focus && !self.focused && self.wiz.is_none() {
+            self.reload();
+            if self.watch.is_some() { self.find_setups() }
+            if let Page::Game(id) = self.page {
+                if self.view.as_ref().is_some_and(|v| v.saves.is_none() && !v.looking && v.add_to.is_none()) {
+                    self.load_view(id);
+                }
+            }
+        }
+        self.focused = focus;
+        if close && (self.ex.running.is_some() || self.wiz.as_ref().is_some_and(|w| w.removing)) {
+            // Closing now would cut the job in half.
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            self.say("Still working, so GameHub was minimised instead of closed.", WARN);
+        }
+        if let Some(p) = drop.filter(|_| self.ex.running.is_none()) {
+            self.choose_source(&p);
+            self.page = Page::Extract;
+        }
+        if !self.blended {
+            self.blended = true;
+            blend_title_bar();
+        }
+        // The two lamps. The sidebar has no colour of its own, so the window reads as one piece.
+        let full = ctx.content_rect();
+        let p = ctx.layer_painter(LayerId::background());
+        let t = fx::clock(&ctx, self.set.motion);
+        let dash = self.page == Page::Dashboard;
+        let pic = match self.page { Page::Dashboard => self.art("dashboard"), Page::Library => self.art("library"), _ => None };
+        if let Some(i) = &pic {
+            let s = i.resolution_vec2();
+            let (ra, rb) = (s.x / s.y, full.width() / full.height());
+            let uv = Rect::from_center_size(pos2(0.5, 0.5), if ra > rb { vec2(rb / ra, 1.0) } else { vec2(1.0, ra / rb) });
+            p.image(i.id(), full, uv, Color32::from_gray(150));
+            // The top fades into the title bar's colour, so no edge shows.
+            fx::blend(&p, Rect::from_min_size(full.min, vec2(full.width(), 90.0)), Color32::TRANSPARENT, BG, true);
+        }
+        fx::lamps(&p, full, t, dash);
+        if dash && pic.is_none() { fx::road(&p, full, t) }
+        Panel::left("nav").exact_size(206.0).resizable(false).show_separator_line(false).frame(Frame::new().inner_margin(Margin { left: 16, right: 6, top: 8, bottom: 16 })).show(ui, |ui| {
+            ui.label(bold("GAMEHUB", 22.0).extra_letter_spacing(2.0));
+            ui.add_space(20.0);
+            let lock = self.wiz.as_ref().is_some_and(|w| w.removing);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let mut low = 0.0;
+            for (i, (p, n)) in [(Page::Library, "Library"), (Page::Dashboard, "Dashboard"), (Page::Extract, "Extract & Merge"), (Page::Setups, "Game Setups"), (Page::Settings, "Settings")].into_iter().enumerate() {
+                let on = self.page == p || (p == Page::Library && matches!(self.page, Page::Game(_) | Page::Uninstall));
+                let (r, resp) = ui.allocate_exact_size(vec2(184.0, 42.0), if lock { Sense::hover() } else { Sense::click() });
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, !lock, n));
+                low = r.bottom();
+                let a = ctx.animate_bool(resp.id.with("on"), on);
+                let h = ctx.animate_bool(resp.id, resp.hovered() || resp.has_focus());
+                ui.painter().rect_filled(r, 13.0, CARD.gamma_multiply((a + 0.45 * h).min(1.0)));
+                let c = DIM.lerp_to_gamma(TEXT, a.max(h));
+                nav_icon(ui.painter(), pos2(r.left() + 24.0, r.center().y), i, DIM.lerp_to_gamma(WARM, a));
+                ui.painter().text(pos2(r.left() + 46.0, r.center().y), Align2::LEFT_CENTER, n, FontId::new(15.0, FontFamily::Name("bold".into())), c);
+                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    self.page = p;
+                    self.wiz = None;
+                }
+            }
+            if self.ex.running.is_some() && self.page != Page::Extract {
+                ui.add_space(10.0);
+                busy(ui, "Extracting…");
+            }
+            // This week at a glance, in the space under the menu.
+            let sum: i64 = self.week.iter().map(|x| x.1).sum();
+            let r = Rect::from_min_size(pos2(full.left() + 16.0, full.bottom() - 132.0), vec2(184.0, 114.0));
+            if low + 50.0 < r.top() {
+                let p = ui.painter();
+                p.rect_filled(r, 14.0, PANEL.gamma_multiply(0.8));
+                p.rect_stroke(r, 14.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+                p.text(r.left_top() + vec2(14.0, 12.0), Align2::LEFT_TOP, "Last 7 days", FontId::proportional(12.5), DIM);
+                p.text(r.right_top() + vec2(-14.0, 11.0), Align2::RIGHT_TOP, if sum > 0 { fmt_dur(sum) } else { "–".into() }, FontId::new(14.0, FontFamily::Name("bold".into())), WARM);
+                let max = self.week.iter().map(|x| x.1).max().unwrap_or(0).max(3600) as f32;
+                for (i, (d, s)) in self.week.iter().enumerate() {
+                    let x = r.left() + 14.0 + i as f32 * 23.0;
+                    let h = (42.0 * *s as f32 / max).max(3.0);
+                    let b = Rect::from_min_max(pos2(x, r.bottom() - 26.0 - h), pos2(x + 16.0, r.bottom() - 26.0));
+                    p.rect_filled(b, 3.0, if *s > 0 { ACCENT } else { LINE });
+                    p.text(pos2(x + 8.0, r.bottom() - 21.0), Align2::CENTER_TOP, ["S", "M", "T", "W", "T", "F", "S"][local_time(*d + 43200).wDayOfWeek as usize % 7], FontId::proportional(11.0), DIM);
+                }
+            }
+        });
+        CentralPanel::default().frame(Frame::new().inner_margin(Margin { left: 16, right: 18, top: 8, bottom: 16 })).show(ui, |ui| match self.page {
+            Page::Library => self.library(ui),
+            Page::Dashboard => self.dashboard(ui),
+            Page::Extract => self.extract_page(ui),
+            Page::Setups => self.setups_page(ui),
+            Page::Settings => self.settings_page(ui),
+            Page::Game(id) => self.game_page(ui, id),
+            Page::Uninstall => {
+                let Some(mut w) = self.wiz.take() else { self.page = Page::Library; return };
+                if w.show(ui, &self.bg, &mut self.set, &self.games) {
+                    self.wiz = Some(w);
+                } else {
+                    self.page = Page::Library;
+                    self.scan();
+                }
+            }
+        });
+        if let Some(v) = self.updated.clone() {
+            let busy = self.ex.running.is_some() || self.wiz.is_some();
+            Area::new(Id::unique("update")).anchor(Align2::RIGHT_BOTTOM, [-24.0, -20.0]).order(Order::Foreground).show(&ctx, |ui| {
+                Frame::new().fill(CARD).stroke(Stroke::new(1.0, fx::CYAN)).corner_radius(12.0).inner_margin(12.0).show(ui, |ui| ui.horizontal(|ui| {
+                    ui.label(format!("GameHub {v} is ready."));
+                    if primary(ui, !busy, "Restart") {
+                        crate::update::restart();
+                        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                    }
+                    if ui.button("Later").clicked() { self.updated = None }
+                }));
+            });
+        }
+        if let Some((t, c, end)) = self.toast.clone() {
+            let left = end - ctx.input(|i| i.time);
+            if left <= 0.0 {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+                Area::new(Id::unique("toast")).anchor(Align2::CENTER_BOTTOM, [80.0, -20.0]).order(Order::Foreground).show(&ctx, |ui| {
+                    Frame::new().fill(CARD).stroke(Stroke::new(1.0, c)).corner_radius(8.0).inner_margin(12.0).show(ui, |ui| {
+                        ui.set_max_width(640.0);
+                        ui.label(t);
+                    });
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+    /// Right-click, Paste, then the text Windows hands over; and Ctrl+V in a focused box.
+    #[test]
+    fn boxes_accept_paste() {
+        let ctx = Context::default();
+        let (mut t, mut text) = (0.0, String::new());
+        let mut frame = |text: &mut String, ev: Vec<Event>| {
+            t += 0.05;
+            let i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))), time: Some(t), events: ev, ..Default::default() };
+            let mut at = Rect::NOTHING;
+            let mut o = ctx.run_ui(i, |ui| { at = field(ui, TextEdit::singleline(text).password(true).desired_width(300.0)).rect; });
+            o.textures_delta.clear();
+            let asked = o.viewport_output.values().any(|v| v.commands.contains(&ViewportCommand::RequestPaste));
+            (at, asked)
+        };
+        let click = |pos, button| [true, false].map(|pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE });
+        frame(&mut text, vec![]);
+        let at = frame(&mut text, vec![]).0.center();
+        frame(&mut text, vec![Event::PointerMoved(at)]);
+        for e in click(at, PointerButton::Secondary) { frame(&mut text, vec![e]); }
+        for _ in 0..5 { frame(&mut text, vec![]); }
+        let item = at + vec2(20.0, 15.0);
+        frame(&mut text, vec![Event::PointerMoved(item)]);
+        let mut asked = false;
+        for e in click(item, PointerButton::Primary) { asked |= frame(&mut text, vec![e]).1; }
+        asked |= frame(&mut text, vec![]).1;
+        assert!(asked, "the menu's Paste asks Windows for the text");
+        frame(&mut text, vec![Event::Paste("made-up".into())]);
+        frame(&mut text, vec![]);
+        assert_eq!(text, "made-up");
+        text.clear();
+        for e in click(at, PointerButton::Primary) { frame(&mut text, vec![e]); }
+        frame(&mut text, vec![Event::Paste("again".into())]);
+        assert_eq!(text, "again");
+    }
+}
