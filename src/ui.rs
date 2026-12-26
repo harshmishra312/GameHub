@@ -1217,17 +1217,24 @@ impl App {
                 ui.add_space(6.0);
             }
         }
-        if q.is_empty() && self.show.is_empty() { self.fresh_row(ui) }
         let gap = 18.0;
         let w = ui.available_width() - 14.0;
         let cols = ((w + gap) / (164.0 + gap)).floor().max(1.0) as usize;
         let cw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
         let mut go = None;
-        ui.spacing_mut().item_spacing = vec2(gap, gap);
-        // Only the visible rows are drawn, and only their icons are loaded.
-        let out = self.area("library").show_rows(ui, 196.0, v.len().div_ceil(cols), |ui, rows| {
+        let out = self.area("library").show(ui, |ui| {
             let scrolling = fx::auto_scroll(ui);
-            for r in rows {
+            if q.is_empty() && self.show.is_empty() { self.fresh_row(ui, w, scrolling) }
+            // Only the visible rows are drawn, and only their icons are loaded.
+            let (n, pitch) = (v.len().div_ceil(cols), 196.0 + gap);
+            let (all, _) = ui.allocate_exact_size(vec2(w, n as f32 * pitch - gap), Sense::hover());
+            let clip = ui.clip_rect();
+            let first = (((clip.top() - all.top()) / pitch).floor().max(0.0) as usize).min(n);
+            let last = (((clip.bottom() - all.top()) / pitch).ceil().max(0.0) as usize).min(n);
+            let mut ui = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(pos2(all.left(), all.top() + first as f32 * pitch), all.max)));
+            ui.skip_ahead_auto_ids(first);
+            ui.spacing_mut().item_spacing = vec2(gap, gap);
+            for r in first..last {
                 ui.horizontal(|ui| {
                     for g in v.iter().skip(r * cols).take(cols) {
                         let (rect, resp) = ui.allocate_exact_size(vec2(cw, 196.0), Sense::click());
@@ -1313,7 +1320,7 @@ impl App {
     }
 
     /// Games that came out of Extract & Merge in the last day.
-    fn fresh_row(&mut self, ui: &mut Ui) {
+    fn fresh_row(&mut self, ui: &mut Ui, w: f32, scrolling: bool) {
         let t = now();
         let mut v: Vec<(i64, Game)> = self.fresh.iter().filter(|(_, at)| t - **at < 86400).filter_map(|(d, at)| {
             self.games.iter().find(|g| g.installed && !g.hidden && (is_inside(&g.key, d) || is_inside(d, &g.key))).map(|g| (*at, g.clone()))
@@ -1322,7 +1329,6 @@ impl App {
         v.dedup_by_key(|x| x.1.id);
         if v.is_empty() { return }
         fx::heading(ui, fx::CYAN, "Freshly installed");
-        let w = ui.available_width() - 14.0;
         let n = ((w + 14.0) / 274.0).floor().max(1.0) as usize;
         let cw = ((w - 14.0 * (n as f32 - 1.0)) / n as f32).min(420.0);
         ui.horizontal(|ui| {
@@ -1347,11 +1353,14 @@ impl App {
                 line(21.0, g.name.clone(), FontId::new(16.0, FontFamily::Name("bold".into())), TEXT);
                 let ago = match (t - at) / 60 { m if m < 1 => "just now".into(), m if m < 60 => format!("{m} min ago"), m => format!("{} h ago", m / 60) };
                 line(45.0, format!("Installed {ago}"), FontId::proportional(13.0), fx::CYAN);
-                if corner_play(ui, r, resp.id.with("play"), hot) { self.play(&g) } else if resp.clicked() { self.open(g.id) }
+                let play = corner_play(ui, r, resp.id.with("play"), hot);
+                if scrolling { continue }
+                if play { self.play(&g) } else if resp.clicked() { self.open(g.id) }
             }
         });
         ui.add_space(6.0);
         fx::heading(ui, ACCENT, match self.sort { Sort::Name => "All games by name", Sort::Recent => "Last played", Sort::Played => "Most played" });
+        ui.add_space(4.0);
     }
 
     fn game_page(&mut self, ui: &mut Ui, id: i64) {
