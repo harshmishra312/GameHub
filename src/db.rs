@@ -162,6 +162,11 @@ impl Db {
     pub fn update_session(&self, id: i64, secs: i64, launch: Option<i64>, front: Option<i64>) -> R<()> {
         self.0.execute("UPDATE sessions SET secs=?2,launch_ms=?3,front=?4 WHERE id=?1", params![id, secs, launch, front]).map(|_| ()).map_err(e)
     }
+    /// The game's newest session, if the running game was already open when it was last saved:
+    /// then the recorder was only restarted, and it is still the same session.
+    pub fn unbroken_session(&self, game: i64, began: i64) -> Option<Session> {
+        self.sessions(game, 1).ok()?.pop().filter(|s| began <= s.start + s.secs)
+    }
     pub fn delete_session(&self, id: i64) -> R<()> {
         self.0.execute("DELETE FROM sessions WHERE id=?1", [id]).map(|_| ()).map_err(e)
     }
@@ -287,6 +292,9 @@ mod tests {
         d.set_text(a, "setup_dir", "X").unwrap();
         let s = d.start_session(a, 1000).unwrap();
         d.update_session(s, 120, Some(4000), Some(90)).unwrap();
+        // The game opened at 1003 and never closed: same session. Opened after the last save: a new one.
+        assert_eq!(d.unbroken_session(a, 1003).map(|x| (x.id, x.secs, x.front)), Some((s, 120, Some(90))));
+        assert!(d.unbroken_session(a, 1121).is_none());
         d.store_scan(&[g("b")]).unwrap();
         let v = d.games().unwrap();
         assert!(!v[0].installed && v[1].installed);

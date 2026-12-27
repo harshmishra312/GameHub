@@ -202,6 +202,9 @@ struct App {
     key_box: String,
     db_busy: bool,
     focused: bool,
+    live: Option<Live>,
+    /// When the recorder was last asked what is being played.
+    asked: Option<std::time::Instant>,
     /// Pages before this one, for the back button.
     hist: Vec<Page>,
     shown: Page,
@@ -219,6 +222,21 @@ struct App {
     restore: Option<f32>,
     filling: bool,
     backdrop: (Option<Page>, Option<&'static str>),
+}
+
+/// The game being played right now, as the recorder last told it.
+#[derive(Clone, Copy)]
+struct Live {
+    id: i64,
+    secs: i64,
+    at: std::time::Instant,
+    /// Seconds of it that are already in the numbers read from the database.
+    base: i64,
+}
+impl Live {
+    fn now(&self) -> i64 {
+        self.secs + self.at.elapsed().as_secs() as i64
+    }
 }
 
 /// Work that starts before the window exists. Windows needs about a third of a second to open
@@ -302,12 +320,15 @@ pub fn run(minimized: bool) {
     mark("tray checked");
     let fail = |e: String| { rfd::MessageDialog::new().set_title("GameHub").set_description(format!("GameHub could not open its window.\n\n{e}")).show(); };
     let early = match Early::start() { Ok(e) => e, Err(e) => { fail(e); return } };
-    let o = eframe::NativeOptions {
+    // Pictures for testing are taken off the screen, without disturbing anyone.
+    let shot = std::env::var_os("GAMEHUB_SHOT").is_some();
+    let mut o = eframe::NativeOptions {
         viewport: ViewportBuilder::default().with_title("GameHub").with_inner_size([1180.0, 760.0]).with_min_inner_size([860.0, 560.0])
-            .with_icon(IconData { rgba: crate::track::app_icon_rgba(64), width: 64, height: 64 }).with_active(!minimized),
-        centered: true,
+            .with_icon(IconData { rgba: crate::track::app_icon_rgba(64), width: 64, height: 64 }).with_active(!minimized && !shot),
+        centered: !shot,
         ..Default::default()
     };
+    if shot { o.viewport = o.viewport.with_position([-6000.0, 0.0]) }
     if let Err(e) = eframe::run_native("GameHub", o, Box::new(|cc| {
         // Asked for before the first picture is drawn, so at most one frame is ever seen.
         if minimized { cc.egui_ctx.send_viewport_cmd(ViewportCommand::Minimized(true)) }
@@ -473,6 +494,17 @@ fn play_button(ui: &mut Ui) -> bool {
     ui.painter().add(Shape::convex_polygon(vec![c + vec2(-5.0, -7.0), c + vec2(7.0, 0.0), c + vec2(-5.0, 7.0)], ink, Stroke::NONE));
     ui.painter().text(pos2(c.x + 16.0, c.y), Align2::LEFT_CENTER, "Play", FontId::new(17.0, FontFamily::Name("bold".into())), ink);
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+/// Takes the place of Play while the game runs.
+fn playing_pill(ui: &mut Ui, col: Color32, secs: i64, t: f32) {
+    let (r, resp) = ui.allocate_exact_size(vec2(164.0, 40.0), Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, "Now playing"));
+    let col = col.lerp_to_gamma(Color32::WHITE, 0.25);
+    glow(ui.painter(), r.center(), 110.0, col.gamma_multiply(0.16 + 0.05 * (t * 1.6).sin()));
+    ui.painter().rect(r, 20.0, BG.gamma_multiply(0.8), Stroke::new(1.5, col), StrokeKind::Inside);
+    fx::bars(ui.painter(), pos2(r.left() + 30.0, r.center().y), col, t);
+    ui.painter().text(pos2(r.left() + 52.0, r.center().y), Align2::LEFT_CENTER, "Now playing", FontId::new(16.0, FontFamily::Name("bold".into())), TEXT);
+    ui.label(RichText::new(fmt_clock(secs)).font(FontId::new(27.0, FontFamily::Name("head".into()))).color(TEXT));
 }
 /// The same shape as Play, but quiet.
 fn folder_button(ui: &mut Ui) -> bool {
@@ -655,7 +687,7 @@ impl App {
             db, games: vec![], stats: HashMap::new(), page: Page::Library, rx, icon_tx, icons: asked.into_iter().map(|i| (i, None)).collect(), tints: HashMap::new(), blended: false, banner: (top, None),
             search: String::new(), show: place.show.clone(), sort: Sort::from(&place.sort), setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, week: vec![], art: art.into_iter().map(|n| (n, None)).collect(), scanning: true, view: None, dash: None,
             ex: Extract { source: String::new(), chosen: false, remember: !pw.is_empty(), pw, running: None, log: vec![], progress: None, end: None },
-            wiz: None, toast: None, updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), searches: place.searches.clone(), search_open: false, at: 0.0, restore: Some(place.scroll).filter(|s| *s > 0.0), filling: false, backdrop: (None, None), moved: None, place, bg, set,
+            wiz: None, toast: None, updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, live: None, asked: None, hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), searches: place.searches.clone(), search_open: false, at: 0.0, restore: Some(place.scroll).filter(|s| *s > 0.0), filling: false, backdrop: (None, None), moved: None, place, bg, set,
         };
         a.reload();
         mark("games loaded");
@@ -700,7 +732,27 @@ impl App {
         Ok(a)
     }
 
+    /// Asks the recorder which game is running. True when that changed.
+    fn ask(&mut self, save: bool) -> bool {
+        self.asked = Some(std::time::Instant::now());
+        let Some(n) = crate::track::playing(save) else { return false };
+        // Test hook: GAMEHUB_PLAYING="name:seconds" pretends a game is running.
+        let n = std::env::var("GAMEHUB_PLAYING").ok().and_then(|v| {
+            let (g, s) = v.rsplit_once(':')?;
+            Some((self.games.iter().find(|x| x.name == g)?.id, s.parse().ok()?))
+        }).filter(|_| self.live.is_none()).or(n);
+        if std::env::var_os("GAMEHUB_PLAYING").is_some() && self.live.is_some() { return false }
+        let old = self.live.map(|l| l.id);
+        self.live = n.map(|(id, secs)| Live { id, secs, at: std::time::Instant::now(), base: if save || old != Some(id) { secs } else { self.live.unwrap().base } });
+        self.live.map(|l| l.id) != old
+    }
+    /// The running game, unless it is one the person hides.
+    fn live_game(&self) -> Option<Game> {
+        self.live.and_then(|l| self.game(l.id)).filter(|g| !g.hidden).cloned()
+    }
+
     fn reload(&mut self) {
+        self.ask(true);
         self.games = self.db.games().unwrap_or_default();
         self.stats = self.db.all_stats().unwrap_or_default();
         self.week = self.db.per_day(7).unwrap_or_default();
@@ -807,7 +859,8 @@ impl App {
     }
     /// Steam's own total includes time from before GameHub, so the larger number counts.
     fn played(&self, g: &Game) -> i64 {
-        self.stats.get(&g.id).map_or(0, |s| s.secs).max(g.steam_minutes * 60)
+        let more = self.live.filter(|l| l.id == g.id).map_or(0, |l| l.now() - l.base);
+        (self.stats.get(&g.id).map_or(0, |s| s.secs) + more).max(g.steam_minutes * 60)
     }
     fn last(&self, g: &Game) -> i64 {
         self.stats.get(&g.id).map_or(0, |s| s.last).max(g.last_played)
@@ -1095,6 +1148,10 @@ impl App {
     /// Artwork strip with the game's name; `full` adds the eye and the folder button. Without artwork it is lit in the icon's colour.
     fn hero(&mut self, ui: &mut Ui, g: &Game, h: f32, small: &str, line: &str, full: bool) -> Hero {
         self.want_banner(g.id);
+        let live = self.live.filter(|l| l.id == g.id);
+        let t = fx::clock(ui.ctx(), self.set.motion);
+        // Its light is taken from the icon, which the artwork would otherwise never load.
+        if live.is_some() { self.icon(g.id, &g.exe); }
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
         if full {
             resp.context_menu(|ui| {
@@ -1127,7 +1184,8 @@ impl App {
             glow(&p, pos2(r.right() - 190.0, r.center().y), 200.0, col.gamma_multiply(0.42));
             self.paint_icon(ui, Rect::from_center_size(pos2(r.right() - 190.0, r.center().y), Vec2::splat(h * 0.64)), g);
         }
-        ui.painter().rect_stroke(r, 20.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        if live.is_some() { fx::ink(&p, r.shrink(1.0), 19.0, h * 0.48, col, t) }
+        ui.painter().rect_stroke(r, 20.0, Stroke::new(1.0, if live.is_some() { col.gamma_multiply(0.7) } else { LINE }), StrokeKind::Inside);
         let mut hit = Hero::default();
         {
             // A child that floats on the strip, so what follows still starts below it.
@@ -1144,7 +1202,10 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                hit.play = play_button(ui);
+                match live {
+                    Some(l) => playing_pill(ui, col, l.now(), t),
+                    None => hit.play = play_button(ui),
+                }
                 if full { hit.folder = folder_button(ui); }
             });
         }
@@ -1210,8 +1271,14 @@ impl App {
             });
             return;
         }
-        // Pick up where you left off.
-        if q.is_empty() && self.show.is_empty() {
+        // The game being played, or else pick up where you left off.
+        if let Some(g) = self.live_game().filter(|_| q.is_empty()) {
+            let line = format!("{} played in total", fmt_dur(self.played(&g)));
+            ui.allocate_ui(vec2(ui.available_width() - 14.0, 168.0), |ui| {
+                if self.hero(ui, &g, 168.0, "You're in the game", &line, false).open { self.open(g.id) }
+            });
+            ui.add_space(6.0);
+        } else if q.is_empty() && self.show.is_empty() {
             if let Some(g) = v.iter().filter(|g| self.last(g) > 0).max_by_key(|g| self.last(g)).cloned() {
                 let line = format!("{} played  ·  last on {}", fmt_dur(self.played(&g)), fmt_date(self.last(&g)));
                 ui.allocate_ui(vec2(ui.available_width() - 14.0, 168.0), |ui| {
@@ -1618,7 +1685,20 @@ impl App {
             let mut back = d.year.iter().rev().peekable();
             if back.peek().is_some_and(|x| x.1 == 0) { back.next(); }
             let streak = back.take_while(|x| x.1 > 0).count() as i64;
-            fx::player_card(ui, ever, streak, t);
+            match self.live_game() {
+                Some(g) if ui.available_width() > 800.0 => {
+                    let w = ui.available_width() - 12.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.allocate_ui(vec2(w * 0.54, 128.0), |ui| fx::player_card(ui, ever, streak, t));
+                        ui.allocate_ui(vec2(w * 0.46, 128.0), |ui| self.now_card(ui, &g, t));
+                    });
+                }
+                g => {
+                    fx::player_card(ui, ever, streak, t);
+                    if let Some(g) = g { self.now_card(ui, &g, t) }
+                }
+            }
             let starts: Vec<(i64, i64)> = d.totals.iter().filter_map(|t| t.3.map(|m| (m, t.2))).collect();
             let n: i64 = starts.iter().map(|x| x.1).sum();
             ui.columns(4, |c| {
@@ -1684,6 +1764,30 @@ impl App {
         });
         self.at = out.state.clamped_offset().y;
         if self.dash.is_none() { self.dash = Some(d) }
+    }
+
+    /// What is being played, beside the level.
+    fn now_card(&mut self, ui: &mut Ui, g: &Game, t: f32) {
+        let Some(l) = self.live else { return };
+        self.icon(g.id, &g.exe);
+        let col = self.tints.get(&g.id).copied().unwrap_or(ACCENT);
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 128.0), Sense::click());
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Now playing {}", g.name)));
+        let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+        p.rect_filled(r, 18.0, PANEL.gamma_multiply(0.92));
+        glow(&p, pos2(r.left() + 76.0, r.center().y), 110.0, col.gamma_multiply(0.34));
+        fx::ink(&p, r.shrink(1.0), 17.0, 58.0, col, t);
+        p.rect_stroke(r, 18.0, Stroke::new(1.0 + 0.5 * resp.hovered() as u8 as f32, col.gamma_multiply(0.75)), StrokeKind::Inside);
+        self.paint_icon(ui, Rect::from_center_size(pos2(r.left() + 76.0, r.center().y), Vec2::splat(72.0)), g);
+        let (x, hi) = (r.left() + 134.0, col.lerp_to_gamma(Color32::WHITE, 0.3));
+        fx::bars(&p, pos2(x + 9.0, r.top() + 27.0), hi, t);
+        p.text(pos2(x + 28.0, r.top() + 27.0), Align2::LEFT_CENTER, "NOW PLAYING", FontId::new(12.5, FontFamily::Name("bold".into())), hi);
+        let mut j = text::LayoutJob::simple_singleline(g.name.clone(), FontId::new(20.0, FontFamily::Name("bold".into())), TEXT);
+        j.wrap = text::TextWrapping::truncate_at_width(r.right() - x - 24.0);
+        let gl = p.layout_job(j);
+        p.galley(pos2(x, r.top() + 40.0), gl, TEXT);
+        p.text(pos2(x, r.top() + 90.0), Align2::LEFT_CENTER, fmt_clock(l.now()), FontId::new(34.0, FontFamily::Name("head".into())), TEXT);
+        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() { self.open(g.id) }
     }
 
     fn bar_row(&mut self, ui: &mut Ui, g: Option<&Game>, name: &str, v: i64, max: i64, text: &str) {
@@ -2167,6 +2271,22 @@ impl eframe::App for App {
             }
         }
         self.focused = focus;
+        // The recorder nudges this window when a game starts or ends; the clock counts here.
+        let since = self.asked.map_or(9.0, |a| a.elapsed().as_secs_f32());
+        if since > if self.live.is_some() { 5.0 } else { 0.5 } || (since > 0.5 && !ctx.input(|i| i.pointer.is_moving()) && !focus) {
+            if self.ask(false) && self.wiz.is_none() { self.reload() }
+        } else if since <= 0.5 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(550));
+        }
+        if self.live.is_some() {
+            let shown = matches!(self.page, Page::Library | Page::Dashboard | Page::Game(_));
+            let wait = if focus && shown && self.set.motion { 33 } else {
+                let k = ctx.pixels_per_point();
+                let hid = !focus && ctx.input(|i| i.viewport().outer_rect).is_some_and(|r| crate::track::covered([r.left() * k, r.top() * k, r.right() * k, r.bottom() * k]));
+                if hid { 10_000 } else { 1000 }
+            };
+            ctx.request_repaint_after(std::time::Duration::from_millis(wait));
+        }
         if close && (self.ex.running.is_some() || self.wiz.as_ref().is_some_and(|w| w.removing)) {
             // Closing now would cut the job in half.
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);

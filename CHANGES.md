@@ -1,4 +1,7 @@
 **New in 0.6**
+- Now Playing: while a game runs, the library and the dashboard show it with a running clock and moving colours taken from its icon.
+- Updating GameHub in the middle of a game no longer splits the session in two.
+- The uninstaller's Options page has a new look.
 - When GameHub opens with Windows, it now waits minimized in the taskbar. You can change this in Settings.
 - When GameHub gets a new icon, your desktop, Start menu and taskbar shortcuts show it too.
 - "Freshly installed" scrolls along with your games instead of staying on top.

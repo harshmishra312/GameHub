@@ -183,6 +183,56 @@ fn badge(ui: &mut Ui, g: Glyph, col: Color32) {
     ui.painter().rect_filled(r, 9.0, col.gamma_multiply(0.16));
     paint_glyph(ui.painter(), r.center(), g, col);
 }
+#[derive(Clone, Copy)]
+enum Mark {
+    /// One of several; that many of its three bars are lit.
+    Meter(usize),
+    /// On or off by itself.
+    Switch,
+}
+/// Big coloured choices side by side. Returns the one that was clicked.
+fn tiles(ui: &mut Ui, v: &[(Glyph, Color32, &str, &str)], state: impl Fn(usize) -> (bool, Mark)) -> Option<usize> {
+    const GAP: f32 = 12.0;
+    let w = ((ui.available_width() - GAP * (v.len() as f32 - 1.0)) / v.len() as f32).floor();
+    let lines: Vec<_> = v.iter().map(|x| ui.painter().layout(x.3.into(), FontId::proportional(13.0), DIM, w - 36.0)).collect();
+    let h = 84.0 + lines.iter().map(|g| g.size().y).fold(0.0, f32::max);
+    let mut hit = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        for (i, ((g, col, name, _), line)) in v.iter().zip(lines).enumerate() {
+            let (on, mark) = state(i);
+            let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+            resp.widget_info(|| WidgetInfo::selected(if matches!(mark, Mark::Switch) { Role::CheckBox } else { Role::RadioButton }, true, on, *name));
+            let a = ui.ctx().animate_bool(resp.id.with("on"), on);
+            let hot = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
+            // A switch that is off keeps its colour: that is the state worth seeing.
+            let lit = if matches!(mark, Mark::Switch) { 1.0 } else { a };
+            let tone = DIM.lerp_to_gamma(*col, lit.max(0.6 * hot));
+            ui.painter().rect_filled(r, 14.0, BG.lerp_to_gamma(CARD, 0.35 + 0.35 * a + 0.2 * hot));
+            let p = ui.painter().with_clip_rect(r.shrink(1.0).intersect(ui.clip_rect()));
+            glow(&p, r.left_top() + vec2(74.0, 52.0), 84.0, col.gamma_multiply(0.08 + 0.2 * lit + 0.08 * hot));
+            p.rect_filled(Rect::from_min_size(r.left_top() + vec2(18.0, 0.0), vec2(44.0, 3.0)), 1.5, tone.gamma_multiply(0.3 + 0.7 * lit));
+            p.rect_filled(Rect::from_center_size(r.left_top() + vec2(35.0, 36.0), Vec2::splat(34.0)), 9.0, tone.gamma_multiply(0.18));
+            paint_glyph(&p, r.left_top() + vec2(35.0, 36.0), *g, tone);
+            p.text(r.left_top() + vec2(62.0, 36.0), Align2::LEFT_CENTER, *name, FontId::new(17.0, FontFamily::Name("head".into())), TEXT);
+            p.galley(r.left_top() + vec2(18.0, 66.0), line, DIM);
+            match mark {
+                Mark::Meter(n) => for k in 0..3 {
+                    let b = pos2(r.right() - 38.0 + 8.0 * k as f32, r.top() + 44.0);
+                    p.rect_filled(Rect::from_min_max(b - vec2(0.0, 7.0 + 5.0 * k as f32), b + vec2(5.0, 0.0)), 1.5, if k < n { tone } else { LINE });
+                },
+                Mark::Switch => {
+                    let q = Rect::from_center_size(pos2(r.right() - 38.0, r.top() + 36.0), vec2(40.0, 22.0));
+                    p.rect(q, 11.0, LINE.lerp_to_gamma(*col, a), Stroke::new(1.2, tone), StrokeKind::Inside);
+                    p.circle_filled(pos2(q.left() + 11.0 + 18.0 * a, q.center().y), 7.0, TEXT);
+                }
+            }
+            ui.painter().rect_stroke(r, 14.0, Stroke::new(1.0 + 0.8 * a, LINE.lerp_to_gamma(*col, a.max(0.6 * hot))), StrokeKind::Inside);
+            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() { hit = Some(i) }
+        }
+    });
+    hit
+}
 /// A small arrow that points down when open.
 fn arrow(ui: &mut Ui, on: bool) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
@@ -267,6 +317,7 @@ impl Wizard {
         self.saves = Some(crate::saves::find(&self.game).into_iter().map(|h| (h.grade > Grade::SettingsOnly, h)).collect());
         self.choice = Choice::BackupDelete;
         match step {
+            "options" => self.step = Step::Options,
             "saves" => self.step = Step::Saves,
             "reg" => self.scan(bg, Step::Registry),
             "done" | "open" => { self.demo = true; self.scan(bg, Step::Files) }
@@ -479,23 +530,52 @@ impl Wizard {
 
     fn options(&mut self, ui: &mut Ui, bg: &Bg, set: &mut Settings, all: &[Game]) {
         let mut ch = false;
-        card(ui, |ui| {
-            ui.label(bold("How hard to look for leftovers", 17.0));
-            for (l, n, d) in [(0u8, "Quick", "The game, its own registry keys, and folders with exactly its name."), (1, "Normal", "Also looks one level deeper, inside studio folders."), (2, "Deep", "Also similar names and Windows' own traces. Look-alikes are marked, so read the list.")] {
-                ch |= ui.radio_value(&mut set.scan_level, l, n).changed();
-                ui.label(dim(d));
-            }
-        });
-        card(ui, |ui| {
-            ch |= ui.checkbox(&mut set.reg_backup, "Back up registry entries before deleting them").changed();
-            ui.label(dim("Remembered for next time. Double-clicking the backup file puts them back."));
-            ch |= ui.checkbox(&mut set.to_recycle, "Send files to the Recycle Bin").changed();
-            ui.label(dim("Safer, but the space is only free once you empty the bin. Off means gone for good."));
-        });
-        card(ui, |ui| {
-            ui.label(bold("The game's setup", 17.0));
-            ui.label(dim(if self.game.setup_dir.is_empty() { format!("Will look for it by name in: {}", if set.setup_dirs.is_empty() { "no folders set".into() } else { set.setup_dirs.join(", ") }) } else { self.game.setup_dir.clone() }));
-            if ui.button("Choose it myself…").clicked() { bg.pick(Pick::GameSetup(self.game.id), false) }
+        ui.spacing_mut().item_spacing.y = 12.0;
+        ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 60.0).show(ui, |ui| {
+            fx::auto_scroll(ui);
+            ui.set_width(ui.available_width() - 14.0);
+            card(ui, |ui| {
+                fx::heading(ui, fx::CYAN, "How hard to look for leftovers");
+                let v = [
+                    (Glyph::Check, fx::CYAN, "Quick", "The game, its own registry keys, and folders with exactly its name."),
+                    (Glyph::Folder, ACCENT, "Normal", "Also looks one level deeper, inside studio folders."),
+                    (Glyph::Windows, fx::VIOLET, "Deep", "Also similar names and Windows' own traces. Look-alikes are marked."),
+                ];
+                if let Some(i) = tiles(ui, &v, |i| (set.scan_level == i as u8, Mark::Meter(i + 1))) { set.scan_level = i as u8; ch = true }
+            });
+            card(ui, |ui| {
+                fx::heading(ui, GOOD, "Safety net");
+                let (bin, bin_col, bin_line) = if set.to_recycle { ("Recycle Bin", GOOD, "Files can be brought back until you empty the bin.") } else { ("Recycle Bin", BAD, "Off: files are gone for good, and the space is free at once.") };
+                let v = [
+                    (Glyph::Windows, if set.reg_backup { GOOD } else { WARN }, "Registry backup", if set.reg_backup { "Entries are saved first. Double-click the file to put them back." } else { "Off: deleted entries can't be put back." }),
+                    (Glyph::Bin, bin_col, bin, bin_line),
+                ];
+                let on = [set.reg_backup, set.to_recycle];
+                match tiles(ui, &v, |i| (on[i], Mark::Switch)) {
+                    Some(0) => { set.reg_backup = !set.reg_backup; ch = true }
+                    Some(_) => { set.to_recycle = !set.to_recycle; ch = true }
+                    None => {}
+                }
+            });
+            card(ui, |ui| {
+                fx::heading(ui, WARM, "Game setup");
+                ui.horizontal(|ui| {
+                    badge(ui, Glyph::Box, WARM);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Choose…").clicked() { bg.pick(Pick::GameSetup(self.game.id), false) }
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let d = Path::new(&self.game.setup_dir);
+                            let (a, b) = if !self.game.setup_dir.is_empty() {
+                                (d.file_name().map_or(self.game.setup_dir.clone(), |n| n.to_string_lossy().into_owned()), self.game.setup_dir.clone())
+                            } else if set.setup_dirs.is_empty() { ("No setup folder set".into(), "Add one in Settings, or choose it here.".into()) }
+                            else { ("Found by its name".into(), format!("In {}", set.setup_dirs.join(", "))) };
+                            ui.add(Label::new(bold(a, 15.0)).truncate());
+                            ui.add(Label::new(dim(b)).truncate());
+                        });
+                    });
+                });
+            });
         });
         if ch { let _ = set.save(); }
         if primary(ui, true, "Next: saves") {

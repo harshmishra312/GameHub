@@ -21,6 +21,8 @@ const MSG_RELOAD: u32 = WM_APP + 2;
 const MSG_LAUNCH: u32 = WM_APP + 3;
 const MSG_FRIENDS: u32 = WM_APP + 4;
 const MSG_QUIT: u32 = WM_APP + 5;
+/// Asks which game is running: its number and the seconds so far come back in one value.
+const MSG_NOW: u32 = WM_APP + 6;
 /// These timers run only while a game is running.
 const T_WINDOW: usize = 1;
 const T_ALIVE: usize = 2;
@@ -181,20 +183,39 @@ impl Tracker {
             // Started before GameHub was watching: the start-up time cannot be known.
             let started = (age < 600_000 && now_ms.saturating_sub(age) >= self.began).then(|| now_ms.saturating_sub(age));
             let t0 = clicked.or(started).unwrap_or(now_ms);
+            // The recorder was restarted, by an update for example, while the game stayed open.
+            let same = if clicked.is_none() && started.is_none() && age != u64::MAX { self.db.unbroken_session(id, now() - (age / 1000) as i64) } else { None };
+            if let Some(s) = same {
+                let front_ms = s.front.unwrap_or(0).max(0) as u64 * 1000;
+                diary(&format!("still playing {}: carries on from {}s", self.games[gi].name, s.secs));
+                self.begin(Active { game: gi, session: s.id, t0: now_ms.saturating_sub(s.secs.max(0) as u64 * 1000), procs: vec![p], launch_from: None, launch_ms: s.launch_ms, ended_at: None, front_ms, front_from: (front_pid() == pid).then_some(now_ms) }, handle);
+                return;
+            }
             let back = ((now_ms - t0.min(now_ms)) / 1000) as i64;
             let Ok(session) = self.db.start_session(id, now() - back) else {
                 unsafe { if !handle.is_null() { CloseHandle(handle); } }
                 return;
             };
-            self.active.push(Active { game: gi, session, t0, procs: vec![p], launch_from: clicked.or(started), launch_ms: None, ended_at: None, front_ms: 0, front_from: (front_pid() == pid).then_some(t0) });
-            unsafe {
-                SetTimer(self.hwnd, T_SAVE, 300_000, None);
-                if !crate::config::Settings::load().steam_key.is_empty() {
-                    SetTimer(self.hwnd, T_FRIENDS, (FRIEND_MINUTES * 60_000.0) as u32, None);
-                }
-            }
-            self.tip();
+            self.begin(Active { game: gi, session, t0, procs: vec![p], launch_from: clicked.or(started), launch_ms: None, ended_at: None, front_ms: 0, front_from: (front_pid() == pid).then_some(t0) }, handle);
+            return;
         }
+        self.look_after(handle);
+    }
+
+    fn begin(&mut self, a: Active, handle: HANDLE) {
+        self.active.push(a);
+        unsafe {
+            SetTimer(self.hwnd, T_SAVE, 300_000, None);
+            if !crate::config::Settings::load().steam_key.is_empty() {
+                SetTimer(self.hwnd, T_FRIENDS, (FRIEND_MINUTES * 60_000.0) as u32, None);
+            }
+        }
+        self.tip();
+        self.look_after(handle);
+        nudge();
+    }
+
+    fn look_after(&mut self, handle: HANDLE) {
         unsafe {
             if self.active.iter().any(|a| a.launch_from.is_some() && a.launch_ms.is_none()) {
                 SetTimer(self.hwnd, T_WINDOW, 250, None);
@@ -268,6 +289,8 @@ impl Tracker {
         if !check.is_empty() {
             // A launcher may have handed over to the real game: look once, then allow 20 seconds.
             self.adopt(&check);
+            self.save();
+            nudge();
             unsafe { SetTimer(self.hwnd, T_GRACE, 20_000, None) };
         }
         if !self.active.iter().any(|a| a.procs.iter().any(|p| p.handle.is_null())) {
@@ -308,6 +331,7 @@ impl Tracker {
         if ended {
             crate::steam::match_coplay(&self.db);
             self.tip();
+            nudge();
         }
         if self.active.is_empty() {
             for t in [T_WINDOW, T_ALIVE, T_SAVE, T_FRIENDS] {
@@ -452,6 +476,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                 });
             }
             MSG_QUIT => PostQuitMessage(0),
+            MSG_NOW => return with(|t| {
+                if w == 1 { t.save() }
+                t.active.iter().rev().find(|a| a.ended_at.is_none()).map_or(0, |a| ((t.games[a.game].id << 32) | (awake_ms().saturating_sub(a.t0) / 1000) as i64) as LRESULT)
+            }).unwrap_or(-1),
             WM_TIMER => {
                 with(|t| match w {
                     T_WINDOW => t.check_window(),
@@ -488,6 +516,41 @@ fn class() -> String {
     match std::env::var("GAMEHUB_DATA") {
         Ok(d) => format!("{CLASS}-{}", norm(&d)).chars().take(200).collect(),
         _ => CLASS.into(),
+    }
+}
+
+/// The game being played and its seconds so far; `save` writes them down first.
+/// The outer None means the recorder was busy: ask again later.
+pub fn playing(save: bool) -> Option<Option<(i64, i64)>> {
+    let w = window();
+    if w.is_null() { return Some(None) }
+    let mut r = 0usize;
+    let ok = unsafe { SendMessageTimeoutW(w, MSG_NOW, save as WPARAM, 0, SMTO_ABORTIFHUNG, 60, &mut r) };
+    let r = r as i64;
+    if ok == 0 || r < 0 { return None }
+    Some((r > 0).then_some((r >> 32, r & 0xffff_ffff)))
+}
+/// Asks GameHub's window, if it is open, to draw itself once.
+fn nudge() {
+    let (c, n) = (wide("Window Class"), wide("GameHub"));
+    let mut w = std::ptr::null_mut();
+    unsafe {
+        loop {
+            w = FindWindowExW(std::ptr::null_mut(), w, c.as_ptr(), n.as_ptr());
+            if w.is_null() { break }
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(w, std::ptr::null(), 0);
+        }
+    }
+}
+/// True when the window in front hides all of `r` (screen pixels). The desktop does not count.
+pub fn covered(r: [f32; 4]) -> bool {
+    unsafe {
+        let w = GetForegroundWindow();
+        let mut c = [0u16; 32];
+        let n = GetClassNameW(w, c.as_mut_ptr(), 32).max(0) as usize;
+        let mut q: RECT = std::mem::zeroed();
+        !w.is_null() && !matches!(String::from_utf16_lossy(&c[..n]).as_str(), "WorkerW" | "Progman") && GetWindowRect(w, &mut q) != 0
+            && q.left as f32 <= r[0] + 8.0 && q.top as f32 <= r[1] + 8.0 && q.right as f32 >= r[2] - 8.0 && q.bottom as f32 >= r[3] - 8.0
     }
 }
 

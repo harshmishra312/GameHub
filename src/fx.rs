@@ -60,6 +60,80 @@ pub fn road(p: &Painter, r: Rect, t: f32) {
     glow(p, pos2(cx, top), 260.0, PINK.gamma_multiply(0.10));
 }
 
+/// Smooth random values between 0 and 1.
+fn noise(x: f32, y: f32, z: f32) -> f32 {
+    let h = |x: i32, y: i32, z: i32| {
+        let mut n = (x.wrapping_mul(374_761_393)).wrapping_add(y.wrapping_mul(668_265_263)).wrapping_add(z.wrapping_mul(1_274_126_177)) as u32;
+        n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+        ((n ^ (n >> 16)) & 0xffff) as f32 / 65535.0
+    };
+    let (a, b, c) = (x.floor(), y.floor(), z.floor());
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (u, v, w) = (s(x - a), s(y - b), s(z - c));
+    let (a, b, c) = (a as i32, b as i32, c as i32);
+    let m = |p: f32, q: f32, t: f32| p + (q - p) * t;
+    let f = |c: i32| m(m(h(a, b, c), h(a + 1, b, c), u), m(h(a, b + 1, c), h(a + 1, b + 1, c), u), v);
+    m(f(c), f(c + 1), w)
+}
+
+/// Colour that curls in from the edges like ink dropped in water, and thins out again.
+/// `reach` is how far it can come in, `round` the corner radius.
+pub fn ink(p: &Painter, r: Rect, round: f32, reach: f32, col: Color32, t: f32) {
+    // Fine lines near the edges, wide ones where little happens.
+    let lines = |a: f32, b: f32| {
+        let near = [0.0, 1.0, 2.5, 5.0, 8.0, 12.0, 17.0, 23.0];
+        let mut v: Vec<f32> = near.iter().map(|d| a + d).collect();
+        let n = ((b - a - 46.0) / 6.0).floor().max(1.0);
+        v.extend((1..n as i32).map(|i| a + 23.0 + (b - a - 46.0) * i as f32 / n));
+        v.extend(near.iter().rev().map(|d| b - d));
+        v
+    };
+    let (xs, ys) = (lines(r.left(), r.right()), lines(r.top(), r.bottom()));
+    let light = col.lerp_to_gamma(Color32::WHITE, 0.45);
+    let deep = Color32::from_rgb((col.r() as f32 * 0.75) as u8, (col.g() as f32 * 0.6) as u8, col.b().max(120));
+    let (c, half) = (r.center(), r.size() / 2.0);
+    let mut m = Mesh::default();
+    for y in &ys {
+        for x in &xs {
+            // Distance to the rounded edge, inwards.
+            let q = vec2((x - c.x).abs() - half.x + round, (y - c.y).abs() - half.y + round);
+            let d = round - vec2(q.x.max(0.0), q.y.max(0.0)).length() - q.x.max(q.y).min(0.0);
+            let mut out = Color32::TRANSPARENT;
+            if d > -0.5 && d < reach {
+                let (u, v) = (x * 0.013, y * 0.013);
+                // Bending the space the noise lives in is what makes it curl.
+                let (a, b) = (noise(u, v, t * 0.17), noise(u + 7.3, v + 2.1, t * 0.17));
+                let n = 0.65 * noise(u * 1.5 + 2.6 * a, v * 1.5 + 2.6 * b - t * 0.07, t * 0.22) + 0.35 * noise(u * 3.7 + 3.0 * b, v * 3.7 + 3.0 * a, t * 0.31);
+                let k = d.max(0.0) / reach;
+                let s = ((n * 1.55 - 0.32 - k) / 0.55).clamp(0.0, 1.0);
+                let s = s * s * (3.0 - 2.0 * s) * (1.0 - k);
+                let hue = if a < 0.5 { col.lerp_to_gamma(deep, 1.0 - 2.0 * a) } else { col.lerp_to_gamma(light, 2.0 * a - 1.0) };
+                out = hue.gamma_multiply(0.88 * s);
+            }
+            m.colored_vertex(pos2(*x, *y), out);
+        }
+    }
+    let w = xs.len() as u32;
+    for j in 0..ys.len() as u32 - 1 {
+        for i in 0..w - 1 {
+            let a = j * w + i;
+            if [a, a + 1, a + w, a + w + 1].iter().all(|k| m.vertices[*k as usize].color == Color32::TRANSPARENT) { continue }
+            m.add_triangle(a, a + 1, a + w + 1);
+            m.add_triangle(a, a + w + 1, a + w);
+        }
+    }
+    p.add(m);
+}
+
+/// Four little bars that dance while a game runs.
+pub fn bars(p: &Painter, c: Pos2, col: Color32, t: f32) {
+    for i in 0..4 {
+        let f = i as f32;
+        let h = 5.0 + 11.0 * (0.5 + 0.5 * (t * (3.1 + 0.7 * f) + f * 1.9).sin());
+        p.rect_filled(Rect::from_min_max(pos2(c.x - 9.0 + f * 5.0, c.y + 8.0 - h), pos2(c.x - 6.0 + f * 5.0, c.y + 8.0)), 1.5, col);
+    }
+}
+
 /// Left-to-right (or bottom-to-top) blend of two colours.
 pub fn blend(p: &Painter, r: Rect, a: Color32, b: Color32, up: bool) {
     let mut m = Mesh::default();
@@ -239,6 +313,21 @@ pub fn auto_scroll(ui: &Ui) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// It has to stay cheap: it is drawn many times a second.
+    #[test]
+    fn ink_stays_inside_and_moves() {
+        let ctx = Context::default();
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(1000.0, 168.0));
+        let draw = |t: f32| {
+            let mut out = ctx.run_ui(RawInput::default(), |ui| ink(&ui.painter().with_clip_rect(Rect::EVERYTHING), r, 20.0, 80.0, CYAN, t));
+            out.textures_delta.clear();
+            out.shapes.into_iter().find_map(|s| if let Shape::Mesh(m) = s.shape { Some(m) } else { None }).unwrap()
+        };
+        let (a, b) = (draw(1.0), draw(3.0));
+        assert!(a.vertices.len() < 9000 && a.vertices.iter().all(|v| r.contains(v.pos)));
+        assert_ne!(a.vertices, b.vertices);
+        assert!(a.vertices.iter().filter(|v| v.pos.distance(r.center()) < 3.0).all(|v| v.color == Color32::TRANSPARENT), "the middle stays clear");
+    }
     /// Drives a real list with a pretend mouse.
     #[test]
     fn middle_mouse_scrolls_and_stops() {

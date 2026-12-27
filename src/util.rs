@@ -242,6 +242,12 @@ pub fn fmt_dur(secs: i64) -> String {
     }
 }
 
+/// A running clock: 5:07, 1:05:07.
+pub fn fmt_clock(s: i64) -> String {
+    let s = s.max(0);
+    if s < 3600 { format!("{}:{:02}", s / 60, s % 60) } else { format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60) }
+}
+
 pub fn fmt_ms(ms: i64) -> String {
     if ms < 60_000 { format!("{:.1}s", ms as f64 / 1000.0) } else { format!("{}m {:02}s", ms / 60_000, ms % 60_000 / 1000) }
 }
