@@ -39,10 +39,11 @@ fn main() {
         },
         "--after" => {
             update::wait_for(arg(1));
-            ui::run();
+            ui::run(false);
         }
+        "--startup" => ui::run(config::Settings::load().start_min),
         "--check" => check(arg(1), arg(2), arg(3)),
-        _ => ui::run(),
+        _ => ui::run(false),
     }
 }
 

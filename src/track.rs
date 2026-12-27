@@ -580,12 +580,17 @@ pub fn autostart() -> (bool, bool) {
     let v = crate::library::hive("HKCU").open_subkey(RUN).and_then(|k| k.get_value::<String, _>("GameHub")).ok();
     (v.is_some(), v.is_some_and(|v| !v.contains("--tray")))
 }
+/// Entries from before 0.6.6 don't say that Windows is the one opening the window.
+pub fn renew_autostart() {
+    let v = crate::library::hive("HKCU").open_subkey(RUN).and_then(|k| k.get_value::<String, _>("GameHub")).unwrap_or_default();
+    if std::env::current_exe().is_ok_and(|e| v == format!("\"{}\"", e.display())) { let _ = set_autostart(true, true); }
+}
 pub fn set_autostart(on: bool, window: bool) -> Result<(), String> {
     let k = crate::library::hive("HKCU").open_subkey_with_flags(RUN, winreg::enums::KEY_SET_VALUE).map_err(|e| e.to_string())?;
     if on {
         let e = std::env::current_exe().map_err(|e| e.to_string())?;
         // Opening the window also starts the icon.
-        k.set_value("GameHub", &format!("\"{}\"{}", e.display(), if window { "" } else { " --tray" })).map_err(|e| e.to_string())
+        k.set_value("GameHub", &format!("\"{}\"{}", e.display(), if window { " --startup" } else { " --tray" })).map_err(|e| e.to_string())
     } else {
         k.delete_value("GameHub").map_err(|e| e.to_string())
     }

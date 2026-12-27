@@ -1,4 +1,5 @@
 **New in 0.6**
+- When GameHub opens with Windows, it now waits minimized in the taskbar. You can change this in Settings.
 - When GameHub gets a new icon, your desktop, Start menu and taskbar shortcuts show it too.
 - "Freshly installed" scrolls along with your games instead of staying on top.
 - New icon, and new backgrounds for Extract & Merge, Game Setups and Settings.

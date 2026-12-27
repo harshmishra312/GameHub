@@ -25,6 +25,8 @@ pub struct Settings {
     /// Have a free service draw what no store has. Its first name was on by default in 0.6.0.
     #[serde(rename = "draw_missing_art")]
     pub draw_art: bool,
+    /// Opened by Windows at sign-in, the window waits in the taskbar.
+    pub start_min: bool,
 }
 
 /// Where the window was left. Kept apart from the settings: it changes often and may be lost.
@@ -66,7 +68,7 @@ impl Default for Settings {
         Settings {
             game_dirs: vec![], setup_dirs: vec![], backup_dir: String::new(), extract_dest: String::new(),
             extract_pw: String::new(), extract_name_from_folder: false, extract_open_done: true,
-            reg_backup: true, to_recycle: true, scan_level: 1, steam_key: String::new(), motion: true, fetch_art: true, draw_art: false,
+            reg_backup: true, to_recycle: true, scan_level: 1, steam_key: String::new(), motion: true, fetch_art: true, draw_art: false, start_min: true,
         }
     }
 }

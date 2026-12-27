@@ -280,7 +280,7 @@ pub fn mark(what: &str) {
     }
 }
 
-pub fn run() {
+pub fn run(minimized: bool) {
     mark("start");
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -290,7 +290,7 @@ pub fn run() {
         CreateMutexW(std::ptr::null(), 0, wide(&format!("Local\\GameHubWindow{id}")).as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let w = FindWindowW(wide("Window Class").as_ptr(), wide("GameHub").as_ptr());
-            if !w.is_null() {
+            if !w.is_null() && !minimized {
                 ShowWindow(w, SW_RESTORE);
                 SetForegroundWindow(w);
             }
@@ -298,16 +298,21 @@ pub fn run() {
         }
     }
     crate::track::ensure();
+    crate::track::renew_autostart();
     mark("tray checked");
     let fail = |e: String| { rfd::MessageDialog::new().set_title("GameHub").set_description(format!("GameHub could not open its window.\n\n{e}")).show(); };
     let early = match Early::start() { Ok(e) => e, Err(e) => { fail(e); return } };
     let o = eframe::NativeOptions {
         viewport: ViewportBuilder::default().with_title("GameHub").with_inner_size([1180.0, 760.0]).with_min_inner_size([860.0, 560.0])
-            .with_icon(IconData { rgba: crate::track::app_icon_rgba(64), width: 64, height: 64 }),
+            .with_icon(IconData { rgba: crate::track::app_icon_rgba(64), width: 64, height: 64 }).with_active(!minimized),
         centered: true,
         ..Default::default()
     };
-    if let Err(e) = eframe::run_native("GameHub", o, Box::new(|cc| App::new(cc, early).map(|a| Box::new(a) as _).map_err(|e| e.into()))) {
+    if let Err(e) = eframe::run_native("GameHub", o, Box::new(|cc| {
+        // Asked for before the first picture is drawn, so at most one frame is ever seen.
+        if minimized { cc.egui_ctx.send_viewport_cmd(ViewportCommand::Minimized(true)) }
+        App::new(cc, early).map(|a| Box::new(a) as _).map_err(|e| e.into())
+    })) {
         fail(e.to_string());
     }
 }
@@ -1981,6 +1986,9 @@ impl App {
                 let (mut icon, mut window) = self.autostart;
                 let mut ch = ui.checkbox(&mut window, "Open GameHub").changed();
                 if ch && window { icon = true }
+                ui.indent("min", |ui| {
+                    if ui.add_enabled(window, Checkbox::new(&mut self.set.start_min, "Start minimized")).on_hover_text("Waits in the taskbar until you click it").changed() { self.save_set() }
+                });
                 ch |= ui.add_enabled(!window, Checkbox::new(&mut icon, "Record play time")).on_hover_text("Starts only the small icon next to the clock. It records play time while this window is closed.").changed();
                 if ch {
                     match crate::track::set_autostart(icon, window) {
