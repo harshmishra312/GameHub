@@ -294,7 +294,8 @@ impl App {
             let top = r.top() + 10.0;
             let y = |s: i64| top + s as f32 / 3600.0 * HOUR;
             let body = Rect::from_min_max(pos2(r.left() + GUTTER, top), pos2(r.right(), y(86400)));
-            ui.painter().rect_filled(body, 12.0, PANEL.gamma_multiply(0.6));
+            // Reaches behind the hours too, so they stay readable on the picture.
+            ui.painter().rect_filled(Rect::from_min_max(pos2(r.left() - 4.0, r.top()), pos2(body.right(), r.bottom() - 4.0)), 12.0, PANEL.gamma_multiply(0.8));
             if (first..first + days).contains(&today) && days > 1 {
                 ui.painter().rect_filled(Rect::from_min_size(pos2(body.left() + cw * (today - first) as f32, top), vec2(cw, body.height())), 0.0, WARM.gamma_multiply(0.04));
             }
