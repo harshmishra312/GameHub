@@ -231,14 +231,14 @@ pub fn player_card(ui: &mut Ui, secs: i64, streak: i64, t: f32) {
     p.text(pos2(bar.right() + 16.0, bar.center().y), Align2::LEFT_CENTER, format!("{} to level {}", crate::util::fmt_dur(left), lv + 1), FontId::proportional(13.0), DIM);
 }
 
-/// One square per day, brighter for longer play. Weeks run left to right.
-pub fn heat(ui: &mut Ui, d: &[(i64, i64)]) {
+/// One square per day, brighter for longer play. Weeks run left to right. Returns the clicked day.
+pub fn heat(ui: &mut Ui, d: &[(i64, i64)]) -> Option<i64> {
     let first = d.first().map_or(0, |x| crate::util::local_time(x.0 + 43200).wDayOfWeek as usize);
     // Monday at the top.
     let lead = (first + 6) % 7;
     let weeks = (d.len() + lead).div_ceil(7);
     let s = ((ui.available_width() - 40.0) / weeks as f32).clamp(10.0, 24.0);
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), (s * 7.0 + 4.0).max(170.0)), Sense::hover());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), (s * 7.0 + 4.0).max(170.0)), Sense::click());
     let o = r.left_top() + vec2(38.0, 2.0);
     for (i, n) in [(0, "Mon"), (2, "Wed"), (4, "Fri"), (6, "Sun")] {
         ui.painter().text(pos2(r.left(), o.y + s * (i as f32 + 0.5)), Align2::LEFT_CENTER, n, FontId::proportional(11.5), DIM);
@@ -250,14 +250,13 @@ pub fn heat(ui: &mut Ui, d: &[(i64, i64)]) {
         let q = Rect::from_min_size(o + vec2((k / 7) as f32 * s, (k % 7) as f32 * s), Vec2::splat(s - 4.0));
         let v = (*secs as f32 / max).sqrt();
         ui.painter().rect_filled(q, 4.0, if *secs == 0 { Color32::from_rgb(28, 33, 60) } else { Color32::from_rgb(58, 44, 110).lerp_to_gamma(Color32::from_rgb(214, 170, 255), v) });
-        if resp.hover_pos().is_some_and(|h| q.contains(h)) {
+        if resp.interact_pointer_pos().or(resp.hover_pos()).is_some_and(|h| q.contains(h)) {
             ui.painter().rect_stroke(q, 4.0, Stroke::new(1.0, TEXT), StrokeKind::Outside);
-            tip = Some(format!("{}: {}", crate::util::fmt_date(*day + 43200), if *secs > 0 { crate::util::fmt_dur(*secs) } else { "nothing".into() }));
+            tip = Some((*day, format!("{}: {}", crate::util::fmt_date(*day + 43200), if *secs > 0 { crate::util::fmt_dur(*secs) } else { "nothing".into() })));
         }
     }
-    if let Some(t) = tip {
-        resp.on_hover_text_at_pointer(t);
-    }
+    let (day, t) = tip?;
+    resp.on_hover_text_at_pointer(t).on_hover_cursor(CursorIcon::PointingHand).clicked().then_some(day)
 }
 
 pub fn heading(ui: &mut Ui, col: Color32, t: &str) {

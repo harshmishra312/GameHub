@@ -40,6 +40,10 @@ pub struct Place {
     pub show: String,
     /// Newest first.
     pub searches: Vec<String>,
+    /// The dashboard's period in days (0 is all time) and whether its capsule shows the 18 weeks.
+    pub dash_days: Option<i64>,
+    pub dash_weeks: bool,
+    pub cal_week: bool,
 }
 impl Place {
     fn file() -> PathBuf {

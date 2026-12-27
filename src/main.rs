@@ -31,7 +31,7 @@ fn main() {
         "--tray" => {
             let _ = track::run_tray();
         }
-        "--quit" => track::quit(),
+        "--quit" => track::quit_own(),
         "--elevated" => uninstall::elevated_main(arg(1), arg(2)),
         "--convert-savedb" => match std::fs::File::open(arg(1)).map_err(|e| e.to_string()).and_then(|f| savedb::convert(std::io::BufReader::new(f), arg(2).as_ref())) {
             Ok(n) => println!("{n} games"),

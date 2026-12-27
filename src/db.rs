@@ -40,6 +40,21 @@ pub struct Session {
     pub front: Option<i64>,
 }
 
+/// A session with its game, for the calendar.
+#[derive(Clone, Debug, Default)]
+pub struct Slot {
+    pub id: i64,
+    pub game: i64,
+    pub name: String,
+    pub start: i64,
+    pub secs: i64,
+    pub launch_ms: Option<i64>,
+    pub front: Option<i64>,
+    pub mates: Vec<(String, Option<f64>)>,
+    /// Still running.
+    pub playing: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Mate {
     pub name: String,
@@ -230,6 +245,15 @@ impl Db {
              WHERE s.start>=?1 GROUP BY g.name COLLATE NOCASE ORDER BY 2 DESC").map_err(e)?;
         s.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
+    /// Every session that touches this time, oldest first, with who was there.
+    pub fn slots(&self, from: i64, to: i64) -> R<Vec<Slot>> {
+        let mut s = self.0.prepare_cached("SELECT s.id,s.game_id,g.name,s.start,s.secs,s.launch_ms,s.front FROM sessions s JOIN games g ON g.id=s.game_id
+             WHERE s.start<?2 AND s.start+MAX(s.secs,1)>?1 ORDER BY s.start").map_err(e)?;
+        let mut v: Vec<Slot> = s.query_map([from, to], |r| Ok(Slot { id: r.get(0)?, game: r.get(1)?, name: r.get(2)?, start: r.get(3)?, secs: r.get(4)?, launch_ms: r.get(5)?, front: r.get(6)?, mates: vec![], playing: false }))
+            .map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+        for x in &mut v { x.mates = self.session_mates(x.id).unwrap_or_default() }
+        Ok(v)
+    }
     /// Seconds per local day, oldest first.
     pub fn per_day(&self, days: i64) -> R<Vec<(i64, i64)>> {
         self.days(days, 0)
@@ -239,12 +263,12 @@ impl Db {
         let off = crate::util::utc_offset();
         let today = (crate::util::now() + off) / 86400;
         let mut v: Vec<(i64, i64)> = (today - days + 1..=today).map(|d| (d * 86400 - off, 0)).collect();
-        let mut s = self.0.prepare_cached("SELECT (start+?1)/86400, SUM(secs) FROM sessions WHERE (start+?1)/86400>?2 AND (?3=0 OR game_id=?3) GROUP BY 1").map_err(e)?;
-        let rows = s.query_map(params![off, today - days, game], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(e)?;
-        for (d, secs) in rows.flatten() {
-            if let Some(x) = v.get_mut((d - (today - days + 1)).max(0) as usize) {
-                x.1 += secs;
-            }
+        let first = today - days + 1;
+        let mut s = self.0.prepare_cached("SELECT start,secs FROM sessions WHERE start+secs>?1 AND (?2=0 OR game_id=?2)").map_err(e)?;
+        let rows = s.query_map(params![first * 86400 - off, game], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(e)?;
+        // Play past midnight counts for both days.
+        for (d, a, b) in rows.flatten().flat_map(|(t, n)| crate::util::split_days(t, n, off)) {
+            if let Some(x) = usize::try_from(d - first).ok().and_then(|i| v.get_mut(i)) { x.1 += b - a }
         }
         Ok(v)
     }
@@ -307,7 +331,9 @@ mod tests {
     fn mates_add_up() {
         let mut d = Db::init(Connection::open_in_memory().unwrap()).unwrap();
         d.store_scan(&[g("a")]).unwrap();
-        let s = d.start_session(1, crate::util::now()).unwrap();
+        // Today at midnight, so the test never runs over into tomorrow.
+        let t = d.per_day(1).unwrap()[0].0;
+        let s = d.start_session(1, t).unwrap();
         d.add_mate(s, "1", "Sam", None).unwrap();
         assert_eq!(d.session_mates(s).unwrap()[0].1, None);
         d.add_mate(s, "1", "Sam", Some(2.0)).unwrap();
@@ -317,5 +343,11 @@ mod tests {
         d.update_session(s, 300, None, None).unwrap();
         assert_eq!(d.per_day(7).unwrap().iter().map(|x| x.1).sum::<i64>(), 300);
         assert_eq!(d.per_day(7).unwrap().last().unwrap().1, 300);
+        // Ten minutes across the last midnight belong half to each day.
+        let n = d.start_session(1, t - 300).unwrap();
+        d.update_session(n, 600, None, None).unwrap();
+        assert_eq!(d.per_day(2).unwrap().iter().map(|x| x.1).collect::<Vec<_>>(), [300, 600]);
+        let v = d.slots(t, t + 86400).unwrap();
+        assert_eq!(v.iter().map(|x| (x.id, x.mates.len())).collect::<Vec<_>>(), [(n, 0), (s, 1)]);
     }
 }

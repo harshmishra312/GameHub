@@ -563,6 +563,13 @@ pub fn launching(id: i64) {
 pub fn quit() {
     unsafe { PostMessageW(window(), MSG_QUIT, 0, 0) };
 }
+/// Quits only a helper that runs from this program's own folder, never another copy's.
+pub fn quit_own() {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window(), &mut pid) };
+    let own = norm(&crate::config::app_dir().to_string_lossy());
+    if process_path(pid).is_some_and(|p| Path::new(&p).parent().is_some_and(|d| norm(&d.to_string_lossy()) == own)) { quit() }
+}
 /// Starts the tray helper. After an update the old helper is replaced by the new one.
 pub fn ensure() {
     let v = crate::config::data_dir().join("tray-version.txt");

@@ -1,4 +1,8 @@
 **New in 0.6**
+- Calendar: a page under Dashboard that shows what you played from when to when, by day or by week.
+- The dashboard has a small calendar too. Its arrows slide to the last 18 weeks and back, and a click on a bar in the chart shows that day.
+- The dashboard remembers its period (7 days, 30 days, Year, All time).
+- Play past midnight now counts for both days.
 - Now Playing: while a game runs, the library and the dashboard show it with a running clock and moving colours taken from its icon.
 - Updating GameHub in the middle of a game no longer splits the session in two.
 - The uninstaller's Options page has a new look.

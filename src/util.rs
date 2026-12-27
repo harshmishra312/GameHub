@@ -242,6 +242,63 @@ pub fn fmt_dur(secs: i64) -> String {
     }
 }
 
+/// A stretch of time as (day, from, to) per local day, seconds counted from its midnight.
+pub fn split_days(start: i64, secs: i64, off: i64) -> Vec<(i64, i64, i64)> {
+    let (mut a, b) = (start + off, start + off + secs.max(0));
+    let mut v = vec![];
+    while a < b {
+        let d = a.div_euclid(86400);
+        let e = b.min((d + 1) * 86400);
+        v.push((d, a - d * 86400, e - d * 86400));
+        a = e;
+    }
+    v
+}
+pub const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+pub const WEEKDAYS_LONG: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+pub const MONTHS_LONG: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+/// 0 is Monday. Day 0 was a Thursday.
+pub fn weekday(day: i64) -> usize {
+    (day + 3).rem_euclid(7) as usize
+}
+/// Year, month (1 to 12) and day of the month of a day number.
+pub fn civil(day: i64) -> (i64, i64, i64) {
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + (m <= 2) as i64, m, doy - (153 * mp + 2) / 5 + 1)
+}
+pub fn from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - (m <= 2) as i64;
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    y.div_euclid(400) * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+/// Sun 27 Dec
+pub fn fmt_day(day: i64) -> String {
+    let (_, m, d) = civil(day);
+    format!("{} {d} {}", WEEKDAYS[weekday(day)], MONTHS[m as usize - 1])
+}
+pub fn fmt_day_long(day: i64) -> String {
+    let (y, m, d) = civil(day);
+    format!("{}, {d} {} {y}", WEEKDAYS_LONG[weekday(day)], MONTHS_LONG[m as usize - 1])
+}
+/// 21 – 27 Dec 2026, or 28 Dec 2026 – 3 Jan 2027
+pub fn fmt_span(a: i64, b: i64) -> String {
+    let ((y, m, d), (y2, m2, d2)) = (civil(a), civil(b));
+    let (n, n2) = (MONTHS[m as usize - 1], MONTHS[m2 as usize - 1]);
+    if y != y2 { format!("{d} {n} {y} – {d2} {n2} {y2}") } else if m != m2 { format!("{d} {n} – {d2} {n2} {y2}") } else { format!("{d} – {d2} {n2} {y2}") }
+}
+/// Seconds since midnight as 6:39 PM.
+pub fn fmt_ampm(s: i64) -> String {
+    let h = s / 3600 % 24;
+    format!("{}:{:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, s % 3600 / 60, if h < 12 { "AM" } else { "PM" })
+}
+
 /// A running clock: 5:07, 1:05:07.
 pub fn fmt_clock(s: i64) -> String {
     let s = s.max(0);
@@ -401,6 +458,16 @@ fn size_below(p: &Path) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dates() {
+        for (d, c, w) in [(0, (1970, 1, 1), 3), (20_814, (2026, 12, 27), 6), (19_782, (2024, 2, 29), 3), (20_819, (2027, 1, 1), 4)] {
+            assert_eq!((civil(d), from_civil(c.0, c.1, c.2), weekday(d)), (c, d, w));
+        }
+        assert_eq!(fmt_span(20_815, 20_821), "28 Dec 2026 – 3 Jan 2027");
+        assert_eq!([0, 43_200, 67_140, 86_400].map(fmt_ampm), ["12:00 AM", "12:00 PM", "6:39 PM", "12:00 AM"]);
+        // 11:30 PM local for an hour, five and a half hours ahead of UTC.
+        assert_eq!(split_days(86_400 - 1800 - 19_800, 3600, 19_800), [(0, 84_600, 86_400), (1, 0, 1800)]);
+    }
     #[test]
     fn names() {
         assert_eq!(clean_name("Buckshot.Roulette.v2.1.0-OFME"), "Buckshot Roulette");

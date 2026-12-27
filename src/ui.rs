@@ -16,6 +16,9 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+#[path = "calendar.rs"]
+mod calendar;
+
 // Midnight blue lit by two lamps: a cool one top right and a warm one bottom left.
 pub const BG: Color32 = Color32::from_rgb(12, 15, 30);
 pub const PANEL: Color32 = Color32::from_rgb(22, 27, 50);
@@ -98,6 +101,7 @@ impl Bg {
 enum Page {
     Library,
     Dashboard,
+    Calendar,
     Extract,
     Setups,
     Settings,
@@ -106,10 +110,10 @@ enum Page {
 }
 impl Page {
     fn name(self) -> &'static str {
-        match self { Page::Library => "library", Page::Dashboard => "dashboard", Page::Extract => "extract", Page::Setups => "setups", Page::Settings => "settings", Page::Game(_) | Page::Uninstall => "game" }
+        match self { Page::Library => "library", Page::Dashboard => "dashboard", Page::Calendar => "calendar", Page::Extract => "extract", Page::Setups => "setups", Page::Settings => "settings", Page::Game(_) | Page::Uninstall => "game" }
     }
     fn backdrop(self) -> &'static [&'static str] {
-        match self { Page::Library => &["library-bg", "library"], Page::Dashboard => &["dashboard"], Page::Extract => &["extract-bg"], Page::Setups => &["setups-bg"], Page::Settings => &["settings-bg"], _ => &[] }
+        match self { Page::Library => &["library-bg", "library"], Page::Dashboard => &["dashboard"], Page::Calendar => &["calendar-bg", "dashboard"], Page::Extract => &["extract-bg"], Page::Setups => &["setups-bg"], Page::Settings => &["settings-bg"], _ => &[] }
     }
 }
 #[derive(PartialEq, Clone, Copy)]
@@ -203,6 +207,16 @@ struct App {
     db_busy: bool,
     focused: bool,
     live: Option<Live>,
+    /// The dashboard's period, its small calendar and the day marked in it.
+    days: i64,
+    dash_weeks: bool,
+    strip_day: Option<i64>,
+    /// The calendar page: the chosen day, the month beside it, and sessions already read.
+    cal_week: bool,
+    cal_day: i64,
+    cal_month: (i64, i64),
+    cal_jump: bool,
+    cal: HashMap<(i64, i64), std::rc::Rc<Vec<crate::db::Slot>>>,
     /// When the recorder was last asked what is being played.
     asked: Option<std::time::Instant>,
     /// Pages before this one, for the back button.
@@ -268,7 +282,7 @@ impl Early {
         };
         let (s, g, x) = (set.clone(), games.clone(), db.extracted());
         go(Box::new(move |send| send(Ev::Scan(scan(&s, &g, &x)))));
-        let page = [Page::Dashboard, Page::Extract, Page::Setups, Page::Settings].into_iter().find(|p| p.name() == place.page).unwrap_or(Page::Library);
+        let page = [Page::Dashboard, Page::Calendar, Page::Extract, Page::Setups, Page::Settings].into_iter().find(|p| p.name() == place.page).unwrap_or(Page::Library);
         let mut art = vec![];
         if page == Page::Library { art.push("banner") }
         art.extend(crate::icons::first_art(page.backdrop()));
@@ -617,6 +631,12 @@ fn nav_icon(p: &Painter, c: Pos2, i: usize, col: Color32) {
             p.rect_filled(Rect::from_center_size(c + vec2(0.0, -5.5), vec2(17.0, 4.5)), 1.5, col);
             p.line_segment([c + vec2(-2.5, 1.0), c + vec2(2.5, 1.0)], s);
         }
+        5 => {
+            p.rect_stroke(Rect::from_center_size(c + vec2(0.0, 1.0), vec2(15.0, 14.0)), 2.5, s, StrokeKind::Middle);
+            p.line_segment([c + vec2(-7.0, -2.0), c + vec2(7.0, -2.0)], s);
+            for x in [-3.5, 3.5] { p.line_segment([c + vec2(x, -8.5), c + vec2(x, -5.0)], s); }
+            p.rect_filled(Rect::from_center_size(c + vec2(2.8, 3.2), vec2(4.0, 4.0)), 1.0, col);
+        }
         _ => for (y, x) in [(-5.0, 3.0), (5.0, -3.0)] {
             p.line_segment([c + vec2(-8.0, y), c + vec2(8.0, y)], s);
             p.circle(c + vec2(x, y), 3.2, BG, s);
@@ -687,13 +707,14 @@ impl App {
             db, games: vec![], stats: HashMap::new(), page: Page::Library, rx, icon_tx, icons: asked.into_iter().map(|i| (i, None)).collect(), tints: HashMap::new(), blended: false, banner: (top, None),
             search: String::new(), show: place.show.clone(), sort: Sort::from(&place.sort), setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, week: vec![], art: art.into_iter().map(|n| (n, None)).collect(), scanning: true, view: None, dash: None,
             ex: Extract { source: String::new(), chosen: false, remember: !pw.is_empty(), pw, running: None, log: vec![], progress: None, end: None },
-            wiz: None, toast: None, updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, live: None, asked: None, hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), searches: place.searches.clone(), search_open: false, at: 0.0, restore: Some(place.scroll).filter(|s| *s > 0.0), filling: false, backdrop: (None, None), moved: None, place, bg, set,
+            wiz: None, toast: None, updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, live: None, asked: None, days: place.dash_days.unwrap_or(30), dash_weeks: place.dash_weeks, strip_day: None, cal_week: place.cal_week, cal_day: App::today(), cal_month: { let c = civil(App::today()); (c.0, c.1) }, cal_jump: place.page != "calendar" || place.scroll <= 0.0, cal: HashMap::new(), hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), searches: place.searches.clone(), search_open: false, at: 0.0, restore: Some(place.scroll).filter(|s| *s > 0.0), filling: false, backdrop: (None, None), moved: None, place, bg, set,
         };
         a.reload();
         mark("games loaded");
         // One look when the window opens, already under way. After that only the Refresh button looks again.
         match a.place.page.as_str() {
             "dashboard" => a.page = Page::Dashboard,
+            "calendar" => a.page = Page::Calendar,
             "extract" => a.page = Page::Extract,
             "setups" => a.page = Page::Setups,
             "settings" => a.page = Page::Settings,
@@ -706,6 +727,7 @@ impl App {
         // Test hook: open straight on a page for screenshots.
         match std::env::var("GAMEHUB_PAGE").unwrap_or_default().as_str() {
             "dash" => a.page = Page::Dashboard,
+            "cal" => a.page = Page::Calendar,
             "extract" => a.page = Page::Extract,
             "setups" => a.page = Page::Setups,
             "search" => a.search_open = true,
@@ -759,6 +781,7 @@ impl App {
         self.extracted = self.db.extracted();
         self.fresh = self.db.extracted_at();
         self.dash = None;
+        self.cal.clear();
     }
     fn say(&mut self, t: impl Into<String>, c: Color32) {
         let t = t.into();
@@ -819,6 +842,7 @@ impl App {
             // Hidden games stay hidden the next time.
             show: if self.show == "hidden" { String::new() } else { self.show.clone() },
             searches: self.searches.clone(),
+            dash_days: Some(self.days), dash_weeks: self.dash_weeks, cal_week: self.cal_week,
         };
         if now == self.place { self.moved = None; return }
         let t = ctx.input(|i| i.time);
@@ -1517,7 +1541,7 @@ impl App {
                 return;
             }
             ui.label(bold("Last 30 days", 17.0));
-            day_chart(ui, &v.days);
+            if let Some(ts) = day_chart(ui, &v.days, 170.0) { self.open_day((ts + utc_offset()) / 86400, false) }
             ui.add_space(4.0);
             ui.label(bold("Sessions", 17.0));
             let mut again = false;
@@ -1657,7 +1681,7 @@ impl App {
     }
 
     fn dashboard(&mut self, ui: &mut Ui) {
-        let mut days = self.dash.as_ref().map_or(30, |d| d.days);
+        let mut days = self.days;
         ui.horizontal(|ui| {
             self.back_here(ui);
             ui.label(bold("Dashboard", 24.0));
@@ -1666,6 +1690,7 @@ impl App {
                 ui.selectable_value(&mut days, d, n);
             }
         });
+        self.days = days;
         if self.dash.as_ref().is_none_or(|d| d.days != days) {
             let since = if days == 0 { 0 } else { now() - days * 86400 };
             self.dash = Some(Dash {
@@ -1718,12 +1743,9 @@ impl App {
             ui.columns(2, |c| {
                 card(&mut c[0], |ui| {
                     fx::heading(ui, fx::CYAN, if d.per_day.len() == 7 { "Hours per day, last 7 days" } else { "Hours per day, last 30 days" });
-                    day_chart(ui, &d.per_day);
+                    if let Some(ts) = day_chart(ui, &d.per_day, 217.0) { self.show_day(ts) }
                 });
-                card(&mut c[1], |ui| {
-                    fx::heading(ui, fx::VIOLET, "Last 18 weeks");
-                    fx::heat(ui, &d.year);
-                });
+                self.side_card(&mut c[1], &d.year);
             });
             card(ui, |ui| {
                 fx::heading(ui, WARM, "Most played");
@@ -2195,8 +2217,9 @@ impl RectShapeImage {
     }
 }
 
-fn day_chart(ui: &mut Ui, d: &[(i64, i64)]) {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 170.0), Sense::hover());
+/// Returns the day whose bar was clicked.
+fn day_chart(ui: &mut Ui, d: &[(i64, i64)], h: f32) -> Option<i64> {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     let plot = Rect::from_min_max(r.min + vec2(34.0, 8.0), r.max - vec2(0.0, 22.0));
     let top = d.iter().map(|x| x.1).max().unwrap_or(0) as f32 / 3600.0;
     let step = [1.0, 2.0, 4.0, 6.0].into_iter().find(|s| top <= s * 4.0).unwrap_or(6.0);
@@ -2212,7 +2235,7 @@ fn day_chart(ui: &mut Ui, d: &[(i64, i64)]) {
     }
     let w = plot.width() / d.len().max(1) as f32;
     let bw = (w - 4.0).min(24.0);
-    let hot = resp.hover_pos().map(|p| ((p.x - plot.left()) / w) as usize);
+    let hot = resp.interact_pointer_pos().or(resp.hover_pos()).map(|p| ((p.x - plot.left()) / w) as usize);
     for (i, (day, s)) in d.iter().enumerate() {
         let x = plot.left() + w * (i as f32 + 0.5);
         if *s > 0 {
@@ -2226,9 +2249,8 @@ fn day_chart(ui: &mut Ui, d: &[(i64, i64)]) {
             p.text(pos2(x, plot.bottom() + 6.0), Align2::CENTER_TOP, format!("{}/{}", t.wDay, t.wMonth), f.clone(), DIM);
         }
     }
-    if let Some((day, s)) = hot.and_then(|i| d.get(i)) {
-        resp.on_hover_text_at_pointer(format!("{}: {}", fmt_date(*day + 43200), if *s > 0 { fmt_dur(*s) } else { "nothing".into() }));
-    }
+    let (day, s) = hot.and_then(|i| d.get(i))?;
+    resp.on_hover_text_at_pointer(format!("{}: {}", fmt_date(*day + 43200), if *s > 0 { fmt_dur(*s) } else { "nothing".into() })).on_hover_cursor(CursorIcon::PointingHand).clicked().then_some(*day)
 }
 
 impl eframe::App for App {
@@ -2305,7 +2327,7 @@ impl eframe::App for App {
         let full = ctx.content_rect();
         let p = ctx.layer_painter(LayerId::background());
         let t = fx::clock(&ctx, self.set.motion);
-        let dash = self.page == Page::Dashboard;
+        let dash = matches!(self.page, Page::Dashboard | Page::Calendar);
         if self.backdrop.0 != Some(self.page) { self.backdrop = (Some(self.page), crate::icons::first_art(self.page.backdrop())) }
         let pic = self.backdrop.1.and_then(|n| self.art(n));
         if let Some(i) = &pic {
@@ -2325,11 +2347,18 @@ impl eframe::App for App {
             let lock = self.wiz.as_ref().is_some_and(|w| w.removing);
             ui.spacing_mut().item_spacing.y = 6.0;
             let mut low = 0.0;
-            for (i, (p, n)) in [(Page::Library, "Library"), (Page::Dashboard, "Dashboard"), (Page::Extract, "Extract & Merge"), (Page::Setups, "Game Setups"), (Page::Settings, "Settings")].into_iter().enumerate() {
+            for (i, p, n) in [(0, Page::Library, "Library"), (1, Page::Dashboard, "Dashboard"), (5, Page::Calendar, "Calendar"), (2, Page::Extract, "Extract & Merge"), (3, Page::Setups, "Game Setups"), (4, Page::Settings, "Settings")] {
                 let on = self.page == p || (p == Page::Library && matches!(self.page, Page::Game(_) | Page::Uninstall));
-                let (r, resp) = ui.allocate_exact_size(vec2(184.0, 42.0), if lock { Sense::hover() } else { Sense::click() });
+                // The calendar belongs to the dashboard, so it sits one step in.
+                let sub = p == Page::Calendar;
+                let (mut r, resp) = ui.allocate_exact_size(vec2(184.0, if sub { 36.0 } else { 42.0 }), if lock { Sense::hover() } else { Sense::click() });
                 resp.widget_info(|| WidgetInfo::labeled(Role::Button, !lock, n));
                 low = r.bottom();
+                if sub {
+                    let x = r.left() + 24.0;
+                    ui.painter().add(Shape::line(vec![pos2(x, r.top() - 4.0), pos2(x, r.center().y), pos2(x + 9.0, r.center().y)], Stroke::new(1.5, LINE)));
+                    r.min.x += 34.0;
+                }
                 let a = ctx.animate_bool(resp.id.with("on"), on);
                 let h = ctx.animate_bool(resp.id, resp.hovered() || resp.has_focus());
                 ui.painter().rect_filled(r, 13.0, CARD.gamma_multiply((a + 0.45 * h).min(1.0)));
@@ -2367,6 +2396,7 @@ impl eframe::App for App {
         CentralPanel::default().frame(Frame::new().inner_margin(Margin { left: 16, right: 18, top: 8, bottom: 16 })).show(ui, |ui| match self.page {
             Page::Library => self.library(ui),
             Page::Dashboard => self.dashboard(ui),
+            Page::Calendar => self.calendar(ui),
             Page::Extract => self.extract_page(ui),
             Page::Setups => self.setups_page(ui),
             Page::Settings => self.settings_page(ui),
