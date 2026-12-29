@@ -242,6 +242,11 @@ pub fn fmt_dur(secs: i64) -> String {
     }
 }
 
+/// When a file was last written, in seconds since 1970; 0 if it can't be told.
+pub fn written(p: &std::path::Path) -> i64 {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64)
+}
+
 /// A stretch of time as (day, from, to) per local day, seconds counted from its midnight.
 pub fn split_days(start: i64, secs: i64, off: i64) -> Vec<(i64, i64, i64)> {
     let (mut a, b) = (start + off, start + off + secs.max(0));

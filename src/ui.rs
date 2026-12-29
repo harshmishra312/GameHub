@@ -13,7 +13,7 @@ use eframe::egui::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 #[path = "calendar.rs"]
@@ -46,6 +46,10 @@ pub enum Ev {
     Art(&'static str, Option<Arc<ColorImage>>),
     Saves(i64, Vec<Hit>),
     Size(i64, u64),
+    /// Whether a game was found to need Steam.
+    NeedsSteam(i64, bool),
+    /// News about a game that waits for Steam: its turn, the text, its colour, still waiting.
+    Launch(u64, String, Color32, bool),
     LastBackup(i64, Option<String>),
     BackedUp(Result<String, String>),
     Extract(Msg),
@@ -151,7 +155,7 @@ struct Dash {
     days: i64,
     year: Vec<(i64, i64)>,
     split: (i64, i64),
-    totals: Vec<(String, i64, i64, Option<i64>)>,
+    totals: Vec<(String, i64, i64, Option<i64>, i64)>,
     per_day: Vec<(i64, i64)>,
     mates: Vec<Mate>,
     first: Option<i64>,
@@ -202,6 +206,11 @@ struct App {
     ex: Extract,
     wiz: Option<Wizard>,
     toast: Option<(String, Color32, f64)>,
+    /// Counts presses on Play, so a game still waiting for Steam gives way to a newer one.
+    turn: Arc<AtomicU64>,
+    /// The game waiting for Steam.
+    waiting: Option<i64>,
+    needs_steam: HashMap<i64, bool>,
     /// An installed update, used from the next start.
     updated: Option<String>,
     autostart: (bool, bool),
@@ -209,6 +218,13 @@ struct App {
     db_busy: bool,
     focused: bool,
     live: Option<Live>,
+    /// The person pressed Refresh, so they get an answer.
+    refreshed: bool,
+    /// A look for a new version is under way; `ask_update`: because the button was pressed.
+    checking: bool,
+    ask_update: bool,
+    /// The version already put in place, waiting for a restart.
+    got: Option<String>,
     /// The dashboard's period, its small calendar and the day marked in it.
     days: i64,
     dash_weeks: bool,
@@ -238,6 +254,11 @@ struct App {
     restore: Option<f32>,
     filling: bool,
     backdrop: (Option<Page>, Option<&'static str>),
+}
+
+/// "2h 10m (25m in background)"
+fn spent(secs: i64, away: i64) -> String {
+    format!("{}{}", fmt_dur(secs), if away >= 60 { format!(" ({} in background)", fmt_dur(away)) } else { String::new() })
 }
 
 /// The game being played right now, as the recorder last told it.
@@ -409,6 +430,14 @@ pub fn bold(t: impl Into<String>, size: f32) -> RichText {
 }
 pub fn dim(t: impl Into<String>) -> RichText {
     RichText::new(t).color(DIM).size(13.0)
+}
+/// Starts a game now; returns what to say about it.
+fn start(g: &Game) -> (String, Color32) {
+    crate::track::launching(g.id);
+    match crate::library::launch(g) {
+        Ok(_) => (format!("Starting {}…", g.name), GOOD),
+        Err(e) => (e, BAD),
+    }
 }
 /// A text box. Ctrl+V works by itself; a right-click offers Paste too.
 fn field(ui: &mut Ui, t: TextEdit) -> Response {
@@ -708,7 +737,7 @@ impl App {
             db, games: vec![], stats: HashMap::new(), page: Page::Library, rx, icon_tx, icons: asked.into_iter().map(|i| (i, None)).collect(), tints: HashMap::new(), blended: false, banner: (top, None),
             search: String::new(), show: place.show.clone(), sort: Sort::from(&place.sort), setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, week: vec![], art: art.into_iter().map(|n| (n, None)).collect(), scanning: true, view: None, dash: None,
             ex: Extract { source: String::new(), chosen: false, remember: !pw.is_empty(), pw, show_pw: false, running: None, log: vec![], progress: None, end: None },
-            wiz: None, toast: None, updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, live: None, asked: None, days: place.dash_days.unwrap_or(30), dash_weeks: place.dash_weeks, strip_day: None, cal_week: place.cal_week, cal_day: App::today(), cal_month: { let c = civil(App::today()); (c.0, c.1) }, cal_jump: place.page != "calendar" || place.scroll <= 0.0, cal: HashMap::new(), hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), searches: place.searches.clone(), search_open: false, at: 0.0, restore: Some(place.scroll).filter(|s| *s > 0.0), filling: false, backdrop: (None, None), moved: None, place, bg, set,
+            wiz: None, toast: None, turn: Arc::default(), waiting: None, needs_steam: HashMap::new(), updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, live: None, refreshed: false, checking: true, ask_update: false, got: None, asked: None, days: place.dash_days.unwrap_or(30), dash_weeks: place.dash_weeks, strip_day: None, cal_week: place.cal_week, cal_day: App::today(), cal_month: { let c = civil(App::today()); (c.0, c.1) }, cal_jump: place.page != "calendar" || place.scroll <= 0.0, cal: HashMap::new(), hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), searches: place.searches.clone(), search_open: false, at: 0.0, restore: Some(place.scroll).filter(|s| *s > 0.0), filling: false, backdrop: (None, None), moved: None, place, bg, set,
         };
         a.reload();
         mark("games loaded");
@@ -734,10 +763,11 @@ impl App {
             "search" => a.search_open = true,
             "hidden" => a.show = "hidden".into(),
             "settings" => a.page = Page::Settings,
-            n if n.starts_with("game:") || n.starts_with("un:") || n.starts_with("backup:") => {
+            n if n.starts_with("game:") || n.starts_with("un:") || n.starts_with("backup:") || n.starts_with("play:") => {
                 let (k, n) = n.split_once(':').unwrap();
                 if let Some(id) = a.games.iter().find(|g| g.name == n).map(|g| g.id) {
                     a.open(id);
+                    if k == "play" { if let Some(g) = a.game(id).cloned() { a.play(&g) } }
                     if k == "backup" {
                         if let Some(v) = &mut a.view { v.backing = true }
                         a.find_saves(id);
@@ -885,7 +915,32 @@ impl App {
     /// Steam's own total includes time from before GameHub, so the larger number counts.
     fn played(&self, g: &Game) -> i64 {
         let more = self.live.filter(|l| l.id == g.id).map_or(0, |l| l.now() - l.base);
-        (self.stats.get(&g.id).map_or(0, |s| s.secs) + more).max(g.steam_minutes * 60)
+        g.total(self.stats.get(&g.id).unwrap_or(&Stats::default()), more)
+    }
+    /// How long a game was played, with its time in the background in brackets.
+    fn played_text(&self, g: &Game) -> String {
+        match self.stats.get(&g.id).map_or(0, |s| s.away) {
+            a if a >= 60 => format!("{} played ({} in background)", fmt_dur(self.played(g)), fmt_dur(a)),
+            _ => format!("{} played", fmt_dur(self.played(g))),
+        }
+    }
+    /// Everything ever played: game, seconds, sessions, average start time, seconds in the background. The same game in two
+    /// folders (moved, or installed again) is one entry, and the store's hours count once.
+    fn all_time(&self) -> Vec<(Game, i64, i64, Option<i64>, i64)> {
+        let mut m: HashMap<String, (Game, i64, i64, i64, i64, i64, i64)> = HashMap::new();
+        for g in &self.games {
+            let (n, s) = (self.played(g), self.stats.get(&g.id).cloned().unwrap_or_default());
+            if n == 0 { continue }
+            let x = m.entry(g.name.to_lowercase()).or_insert((g.clone(), 0, 0, 0, 0, 0, 0));
+            if g.installed && !x.0.installed { x.0 = g.clone() }
+            if g.by_store() { x.1 = x.1.max(n) } else { x.2 += n }
+            x.3 += s.sessions;
+            x.6 += s.away;
+            if let Some(a) = s.avg_launch { x.4 += a * s.sessions; x.5 += s.sessions }
+        }
+        let mut v: Vec<_> = m.into_values().map(|x| (x.0, x.1 + x.2, x.3, (x.5 > 0).then(|| x.4 / x.5), x.6)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
+        v
     }
     fn last(&self, g: &Game) -> i64 {
         self.stats.get(&g.id).map_or(0, |s| s.last).max(g.last_played)
@@ -947,6 +1002,10 @@ impl App {
         if let Some(g) = self.game(id).cloned() {
             if self.last_backup.0 != id { self.last_backup = (id, None) }
             let root = self.set.backup_dir.clone();
+            if crate::steam_first::offered(&g) {
+                let g = g.clone();
+                self.bg.run(move || Ev::NeedsSteam(id, crate::steam_first::wants_steam(&g)));
+            }
             self.bg.run(move || Ev::LastBackup(id, crate::saves::last_backup(&g, &root)));
         }
         self.view = Some(View {
@@ -980,6 +1039,9 @@ impl App {
                     self.reload();
                     crate::track::reload();
                     self.fill_covers();
+                    if std::mem::take(&mut self.refreshed) && self.games.iter().any(|g| g.installed && !g.hidden && g.source == "Epic" && g.steam_minutes == 0) && !crate::library::epic_has_times() {
+                        self.say("No Epic hours on this PC yet. Open the Epic Games launcher once, then press Refresh again.", WARN);
+                    }
                 }
                 Ev::Cover(id, true) => { self.icons.remove(&id); }
                 Ev::Cover(id, false) => if self.banner.0 == id { self.banner.0 = 0; self.want_banner(id) },
@@ -1029,6 +1091,13 @@ impl App {
                     self.reload();
                     if let Some(v) = &mut self.view { v.measuring = false }
                 }
+                Ev::NeedsSteam(id, v) => { self.needs_steam.insert(id, v); }
+                Ev::Launch(turn, t, c, more) => if turn == self.turn.load(Ordering::SeqCst) {
+                    if !more { self.waiting = None }
+                    self.say(t, c);
+                    // Stays up until the game starts.
+                    if let (true, Some(x)) = (more, &mut self.toast) { x.2 += 600.0 }
+                },
                 Ev::LastBackup(id, t) => if self.last_backup.0 == id { self.last_backup.1 = Some(t) },
                 Ev::BackedUp(r) => {
                     if let Some(v) = &mut self.view {
@@ -1074,12 +1143,16 @@ impl App {
                         Err(e) => self.say(e, BAD),
                     }
                 }
-                Ev::Update(r) => match r {
-                    Ok(None) => {}
-                    Ok(Some(v)) => { diary(&format!("updated to {v}, used from the next start")); self.updated = Some(v); }
-                    // Being offline is normal, so this is only written down.
-                    Err(e) => diary(&format!("update check: {e}")),
-                },
+                Ev::Update(r) => {
+                    self.checking = false;
+                    let asked = std::mem::take(&mut self.ask_update);
+                    match r {
+                        Ok(None) => if asked { self.say("You have the newest version.", GOOD) },
+                        Ok(Some(v)) => { diary(&format!("updated to {v}, used from the next start")); self.got = Some(v.clone()); self.updated = Some(v); }
+                        // Being offline is normal, so without a press of the button this is only written down.
+                        Err(e) => { diary(&format!("update check: {e}")); if asked { self.say(e, BAD) } }
+                    }
+                }
                 Ev::Picked(p, x) => self.picked(p, x),
                 Ev::Wiz(e) => {
                     if let Some(w) = &mut self.wiz {
@@ -1163,11 +1236,33 @@ impl App {
     }
 
     fn play(&mut self, g: &Game) {
-        crate::track::launching(g.id);
-        match crate::library::launch(g) {
-            Ok(_) => self.say(format!("Starting {}…", g.name), GOOD),
-            Err(e) => self.say(e, BAD),
+        use crate::steam_first as steam;
+        if self.waiting == Some(g.id) { return }
+        let turn = self.turn.fetch_add(1, Ordering::SeqCst) + 1;
+        self.waiting = None;
+        if !steam::offered(g) || g.steam_first == steam::NEVER || steam::state() == steam::State::Ready {
+            let (t, c) = start(g);
+            return self.say(t, c);
         }
+        // Looking through the game's files and waiting for Steam both take a moment. The game is
+        // started from there too, so it also works while this window is minimized.
+        self.waiting = Some(g.id);
+        let (b, g, now) = (self.bg.clone(), g.clone(), self.turn.clone());
+        std::thread::spawn(move || {
+            let mine = || now.load(Ordering::SeqCst) == turn;
+            if g.steam_first == steam::ALWAYS || steam::wants_steam(&g) {
+                if !mine() { return }
+                b.send(Ev::Launch(turn, format!("Starting Steam first. {} opens when it's ready.", g.name), WARM, true));
+                match steam::get_ready(mine) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(e) => return b.send(Ev::Launch(turn, e, BAD, false)),
+                }
+            }
+            if !mine() { return }
+            let (t, c) = start(&g);
+            b.send(Ev::Launch(turn, t, c, false));
+        });
     }
 
     /// Artwork strip with the game's name; `full` adds the eye and the folder button. Without artwork it is lit in the icon's colour.
@@ -1244,6 +1339,7 @@ impl App {
             ui.label(bold("Library", 24.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add_enabled(!self.scanning, Button::new("Refresh")).on_hover_text("Looks for new and removed games once").clicked() {
+                    self.refreshed = true;
                     self.scan();
                 }
                 if self.scanning {
@@ -1298,14 +1394,14 @@ impl App {
         }
         // The game being played, or else pick up where you left off.
         if let Some(g) = self.live_game().filter(|_| q.is_empty()) {
-            let line = format!("{} played in total", fmt_dur(self.played(&g)));
+            let line = format!("{} in total", self.played_text(&g));
             ui.allocate_ui(vec2(ui.available_width() - 14.0, 168.0), |ui| {
                 if self.hero(ui, &g, 168.0, "You're in the game", &line, false).open { self.open(g.id) }
             });
             ui.add_space(6.0);
         } else if q.is_empty() && self.show.is_empty() {
             if let Some(g) = v.iter().filter(|g| self.last(g) > 0).max_by_key(|g| self.last(g)).cloned() {
-                let line = format!("{} played  ·  last on {}", fmt_dur(self.played(&g)), fmt_date(self.last(&g)));
+                let line = format!("{}  ·  last on {}", self.played_text(&g), fmt_date(self.last(&g)));
                 ui.allocate_ui(vec2(ui.available_width() - 14.0, 168.0), |ui| {
                     let h = self.hero(ui, &g, 168.0, "Jump back in", &line, false);
                     if h.play { self.play(&g) }
@@ -1471,7 +1567,7 @@ impl App {
             let top = ui.cursor().top();
             let src = crate::library::runs_from(&g);
             let l = self.last(&g);
-            let line = if l > 0 { format!("{} played  ·  last on {}", fmt_dur(self.played(&g)), fmt_date(l)) } else { "Not played yet".into() };
+            let line = if l > 0 { format!("{}  ·  last on {}", self.played_text(&g), fmt_date(l)) } else { "Not played yet".into() };
             let mut small = vec![];
             if g.studio.len() > 1 { small.push(g.studio.clone()) }
             small.push(if src == "EXE" { "runs from its EXE".into() } else { format!("runs from {src}") });
@@ -1555,7 +1651,7 @@ impl App {
                     cell(ui, w * 33.0, fmt_datetime(s.start));
                     cell(ui, w * 15.0, RichText::new(fmt_dur(s.secs)).color(WARM)).on_hover_text("From starting the game to closing it");
                     let away = s.front.map(|f| (s.secs - f).max(0));
-                    cell(ui, w * 27.0, dim(match away { Some(a) if a >= 60 => format!("{} in background", fmt_dur(a)), Some(_) => "in front all along".into(), None => String::new() })).on_hover_text("Time spent in another window while the game was still running");
+                    cell(ui, w * 27.0, dim(match away { Some(a) if a >= 60 => format!("({} in background)", fmt_dur(a)), Some(_) => "in front all along".into(), None => String::new() })).on_hover_text("Time spent in another window while the game was still running");
                     cell(ui, w * 21.0, dim(s.launch_ms.map(|x| format!("started in {}", fmt_ms(x))).unwrap_or_default()));
                     if ui.small_button("+ friend").clicked() {
                         v.add_to = if v.add_to == Some(s.id) { None } else { Some(s.id) };
@@ -1597,11 +1693,11 @@ impl App {
     fn facts(&mut self, ui: &mut Ui, g: &Game, v: &mut View, tall: f32) {
         card(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let store = g.steam_minutes * 60 > v.stats.secs;
+            let store = g.by_store();
             let l = self.last(g);
             let ver = crate::version::label(&g.version);
             let backup = match &self.last_backup.1 { None => String::new(), Some(None) => "Never".into(), Some(Some(t)) => t.clone() };
-            let rows: [(String, String, Color32); 8] = [
+            let mut rows: Vec<(String, String, Color32)> = vec![
                 (if store { format!("Played, by {}'s count", g.source) } else { "Played".into() }, fmt_dur(self.played(g)), WARM),
                 ("Sessions".into(), v.stats.sessions.to_string(), TEXT),
                 ("Average start".into(), v.stats.avg_launch.map(fmt_ms).unwrap_or("–".into()), TEXT),
@@ -1611,12 +1707,15 @@ impl App {
                 ("Size".into(), if g.size > 0 { fmt_bytes(g.size) } else { String::new() }, TEXT),
                 ("Folder".into(), g.install_dir.clone(), TEXT),
             ];
+            // Before the folder, which keeps the last line.
+            if crate::steam_first::offered(g) { rows.insert(7, ("Start Steam first".into(), String::new(), TEXT)) }
+            let end = rows.len() - 1;
             let h = ((tall - 38.0) / rows.len() as f32).clamp(40.0, 72.0);
             for (i, (k, t, c)) in rows.into_iter().enumerate() {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
                 if i > 0 { ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, LINE.gamma_multiply(0.55))); }
                 // The folder is long, so it gets a line to itself.
-                let path = i == 7;
+                let path = i == end;
                 let key = ui.painter().text(r.left_center() - vec2(0.0, if path { 10.0 } else { 0.0 }), Align2::LEFT_CENTER, k, FontId::proportional(14.0), DIM);
                 if i == 6 && t.is_empty() {
                     let b = Rect::from_min_max(pos2(r.right() - 110.0, r.center().y - 15.0), pos2(r.right(), r.center().y + 15.0));
@@ -1627,6 +1726,21 @@ impl App {
                         v.measuring = true;
                         let (id, d) = (g.id, g.install_dir.clone());
                         self.bg.run(move || Ev::Size(id, dir_size(Path::new(&d)).0));
+                    }
+                    continue;
+                }
+                if i == 7 && !path {
+                    let auto = match self.needs_steam.get(&g.id) { Some(true) => "Automatic (yes)", Some(false) => "Automatic (no)", None => "Automatic" };
+                    let name = |m| match m { crate::steam_first::ALWAYS => "Always", crate::steam_first::NEVER => "Never", _ => auto };
+                    let b = Rect::from_min_max(pos2(r.right() - 160.0, r.center().y - 16.0), pos2(r.right(), r.center().y + 16.0));
+                    let mut c = ui.new_child(UiBuilder::new().max_rect(b).layout(Layout::right_to_left(Align::Center)));
+                    let mut m = g.steam_first;
+                    ComboBox::from_id_salt("steam first").width(150.0).selected_text(name(m)).show_ui(&mut c, |ui| {
+                        for x in [crate::steam_first::AUTO, crate::steam_first::ALWAYS, crate::steam_first::NEVER] { ui.selectable_value(&mut m, x, name(x)); }
+                    });
+                    if m != g.steam_first {
+                        if let Err(e) = self.db.set_steam_first(g.id, m) { self.say(e, BAD) }
+                        self.reload();
                     }
                     continue;
                 }
@@ -1706,7 +1820,8 @@ impl App {
             fx::auto_scroll(ui);
             ui.set_width(ui.available_width() - 14.0);
             ui.spacing_mut().item_spacing.y = 12.0;
-            let ever: i64 = self.games.iter().map(|g| self.played(g)).sum();
+            let every = self.all_time();
+            let ever: i64 = every.iter().map(|x| x.1).sum();
             // Days in a row up to today; today may still be empty.
             let mut back = d.year.iter().rev().peekable();
             if back.peek().is_some_and(|x| x.1 == 0) { back.next(); }
@@ -1728,9 +1843,9 @@ impl App {
             let starts: Vec<(i64, i64)> = d.totals.iter().filter_map(|t| t.3.map(|m| (m, t.2))).collect();
             let n: i64 = starts.iter().map(|x| x.1).sum();
             ui.columns(4, |c| {
-                fx::neon_tile(&mut c[0], fx::CYAN, &fmt_dur(d.totals.iter().map(|t| t.1).sum()), "played");
+                fx::neon_tile(&mut c[0], fx::CYAN, &fmt_dur(if days == 0 { ever } else { d.totals.iter().map(|t| t.1).sum() }), "played");
                 fx::neon_tile(&mut c[1], fx::PINK, &d.totals.iter().map(|t| t.2).sum::<i64>().to_string(), "sessions");
-                fx::neon_tile(&mut c[2], WARM, &d.totals.len().to_string(), "different games");
+                fx::neon_tile(&mut c[2], WARM, &if days == 0 { every.len() } else { d.totals.len() }.to_string(), "different games");
                 fx::neon_tile(&mut c[3], fx::VIOLET, &if n > 0 { fmt_ms(starts.iter().map(|x| x.0 * x.1).sum::<i64>() / n) } else { "–".into() }, "average start time");
             });
             let mut line = match d.first {
@@ -1750,13 +1865,15 @@ impl App {
             });
             card(ui, |ui| {
                 fx::heading(ui, WARM, "Most played");
-                if d.totals.is_empty() {
+                // All time has the hours from before GameHub too; the stores only know totals, not days.
+                let list: Vec<(String, i64, i64, Option<i64>, i64)> = if days == 0 { every.iter().filter(|x| !x.0.hidden).map(|x| (x.0.name.clone(), x.1, x.2, x.3, x.4)).collect() } else { d.totals.clone() };
+                if list.is_empty() {
                     ui.label(dim("No sessions in this period yet."));
                 }
-                let max = d.totals.first().map_or(1, |t| t.1.max(1));
-                for t in d.totals.iter().take(25) {
+                let max = list.first().map_or(1, |t| t.1.max(1));
+                for t in list.iter().take(25) {
                     let g = self.games.iter().find(|g| g.name.eq_ignore_ascii_case(&t.0)).cloned();
-                    self.bar_row(ui, g.as_ref(), &t.0, t.1, max, &format!("{}  ·  {} session{}{}", fmt_dur(t.1), t.2, if t.2 == 1 { "" } else { "s" }, t.3.map(|m| format!("  ·  starts in {}", fmt_ms(m))).unwrap_or_default()));
+                    self.bar_row(ui, g.as_ref(), &t.0, t.1, max, &format!("{}{}{}", spent(t.1, t.4), if t.2 == 0 { String::new() } else { format!("  ·  {} session{}", t.2, if t.2 == 1 { "" } else { "s" }) }, t.3.map(|m| format!("  ·  starts in {}", fmt_ms(m))).unwrap_or_default()));
                 }
             });
             card(ui, |ui| {
@@ -1774,13 +1891,12 @@ impl App {
                     }
                 });
             });
-            let mut st: Vec<Game> = self.games.iter().filter(|g| g.steam_minutes > 0 && !g.hidden).cloned().collect();
-            if (days == 0 || d.totals.is_empty()) && !st.is_empty() {
-                st.sort_by_key(|g| -g.steam_minutes);
+            let st: Vec<_> = every.iter().filter(|x| !x.0.hidden).collect();
+            if days != 0 && d.totals.is_empty() && !st.is_empty() {
                 card(ui, |ui| {
                     fx::heading(ui, ACCENT, "All-time play time");
-                    for g in st.iter().take(25) {
-                        self.bar_row(ui, Some(g), &g.name, g.steam_minutes, st[0].steam_minutes, &fmt_dur(g.steam_minutes * 60));
+                    for (g, n, ..) in st.iter().take(25) {
+                        self.bar_row(ui, Some(g), &g.name, *n, st[0].1, &fmt_dur(*n));
                     }
                 });
             }
@@ -1818,7 +1934,7 @@ impl App {
             let (i, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
             if let Some(g) = g { self.paint_icon(ui, i, g) }
             cell(ui, 200.0, name).on_hover_text(name);
-            let w = (ui.available_width() - 290.0).max(60.0);
+            let w = (ui.available_width() - 440.0).max(60.0);
             let (r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
             let col = g.and_then(|g| self.tints.get(&g.id)).copied().unwrap_or(ACCENT);
             let b = Rect::from_min_size(r.left_top() + vec2(0.0, 7.0), vec2((w * v as f32 / max as f32).max(4.0), 10.0));
@@ -2199,6 +2315,17 @@ impl App {
             card(ui, |ui| {
                 ui.label(bold(concat!("GameHub ", env!("CARGO_PKG_VERSION")), 17.0));
                 ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.checking, Button::new("Check for updates")).clicked() {
+                        match self.got.clone() {
+                            Some(v) => self.updated = Some(v),
+                            None => {
+                                self.checking = true;
+                                self.ask_update = true;
+                                self.bg.run(|| Ev::Update(crate::update::run()));
+                            }
+                        }
+                    }
+                    if self.checking { ui.spinner(); }
                     if ui.button("Open data folder").clicked() { let _ = shell_open(&data_dir().to_string_lossy(), "", ""); }
                     if ui.button("Quit completely").on_hover_text("Also removes the icon by the clock, so play time is no longer recorded").clicked() {
                         crate::track::quit();

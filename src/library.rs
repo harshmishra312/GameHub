@@ -160,6 +160,8 @@ pub fn scan(s: &Settings, old: &[Game], from: &HashMap<String, String>) -> Scan 
     let mut builds: HashMap<String, String> = HashMap::new();
     let times = crate::steam::play_times();
     let epic = epic_times(&known().local);
+    let epic_dirs = epic_installs(&known().local);
+    let mut epic_names: Option<HashMap<String, String>> = None;
     for a in crate::steam::apps() {
         if let Some(i) = push(&mut v, &a.name, "Steam", &a.dir.to_string_lossy(), true) {
             let g = &mut v[i].g;
@@ -168,6 +170,7 @@ pub fn scan(s: &Settings, old: &[Game], from: &HashMap<String, String>) -> Scan 
             g.uninstall = format!("steam://uninstall/{}", a.id);
             let t = times.get(&a.id).copied().unwrap_or_default();
             g.steam_minutes = t.0;
+            g.store_at = t.2;
             g.last_played = a.last_played.max(t.1);
             g.app_id = a.id;
             builds.insert(g.key.clone(), a.build);
@@ -272,7 +275,7 @@ pub fn scan(s: &Settings, old: &[Game], from: &HashMap<String, String>) -> Scan 
             }
             let reg = entries.iter().find(|x| x.dir == k);
             let name = clean_name(&reg.map(|x| x.name.clone()).unwrap_or_else(|| e.file_name().to_string_lossy().into_owned()));
-            let source = if e.path().join(".egstore").is_dir() { "Epic" } else { "Folder" };
+            let source = if e.path().join(".egstore").is_dir() || epic_dirs.contains_key(&k) { "Epic" } else { "Folder" };
             if let Some(i) = push(&mut v, &name, source, &dir, false) {
                 v[i].g.hidden = sub;
             }
@@ -354,8 +357,11 @@ pub fn scan(s: &Settings, old: &[Game], from: &HashMap<String, String>) -> Scan 
         }
         if g.source == "Epic" {
             let known = entries.iter().find(|x| x.dir == g.key).and_then(|x| epic_id(&x.cmd));
-            if let Some(s) = epic_id(&g.launch).or(known).and_then(|i| epic.get(&i)) {
-                g.steam_minutes = s / 60;
+            let id = epic_id(&g.launch).or(known).or_else(|| epic_dirs.get(&g.key).cloned())
+                .or_else(|| epic_names.get_or_insert_with(|| epic_titles(&crate::util::known().local)).get(&norm(&g.name)).cloned());
+            if let Some(s) = id.and_then(|i| epic.get(&i)) {
+                g.steam_minutes = s.0 / 60;
+                g.store_at = s.1;
             }
         }
         g.name = g.name.replace(['™', '®'], "").trim().to_string();
@@ -435,20 +441,54 @@ fn epic_id(link: &str) -> Option<String> {
     t.rsplit(':').next().filter(|x| !x.is_empty()).map(String::from)
 }
 
-/// Seconds played per game, as the Epic launcher last saw them. Reads one small file;
+/// Seconds played per game, as the Epic launcher last saw them, and when it wrote that down. Reads one small file;
 /// Epic's login is never touched.
-fn epic_times(local: &Path) -> std::collections::HashMap<String, i64> {
+fn epic_times(local: &Path) -> std::collections::HashMap<String, (i64, i64)> {
     let mut m = std::collections::HashMap::new();
     for a in std::fs::read_dir(local.join("com.epicgames.eglv2\\cache\\prod\\account")).into_iter().flatten().flatten() {
+        let at = written(&a.path().join("playtime-cache.json"));
         let Ok(j) = serde_json::from_slice::<serde_json::Value>(&std::fs::read(a.path().join("playtime-cache.json")).unwrap_or_default()) else { continue };
         for i in j["items"].as_array().into_iter().flatten() {
             let s = &i["totalTime"];
             if let (Some(n), Some(s)) = (i["artifactId"].as_str(), s.as_i64().or_else(|| s.as_str()?.parse().ok())) {
-                *m.entry(n.to_lowercase()).or_insert(0) += s;
+                let x = m.entry(n.to_lowercase()).or_insert((0, 0));
+                x.0 += s;
+                if s > 0 { x.1 = x.1.max(at) }
             }
         }
     }
     m
+}
+
+/// Whether the Epic launcher has left its play times on this PC. It does that when it is opened.
+pub fn epic_has_times() -> bool {
+    !epic_times(&known().local).is_empty()
+}
+
+/// Game folder -> Epic's number for the game, from the launcher's own list of installs.
+/// Each line is a change; a later one replaces an earlier one.
+fn epic_installs(local: &Path) -> HashMap<String, String> {
+    let mut m: HashMap<String, (String, String)> = HashMap::new();
+    for l in std::fs::read_to_string(local.join("com.epicgames.eglv2\\installations.jsonl")).unwrap_or_default().lines() {
+        let Ok(j) = serde_json::from_str::<serde_json::Value>(l) else { continue };
+        let Some(i) = j["installationId"].as_str() else { continue };
+        if j["deleted"].as_bool() == Some(true) { m.remove(i); }
+        else if let (Some(d), Some(a)) = (j["dir"].as_str(), j["artifactId"].as_str()) { m.insert(i.into(), (norm_path(d), a.to_lowercase())); }
+    }
+    m.into_values().collect()
+}
+
+/// Game name -> Epic's number for it, from the launcher's list of the games someone owns.
+/// A name that stands for two games is left out.
+fn epic_titles(local: &Path) -> HashMap<String, String> {
+    let j: serde_json::Value = serde_json::from_slice(&std::fs::read(local.join("com.epicgames.eglv2\\cache\\prod\\catalog-cache.json")).unwrap_or_default()).unwrap_or_default();
+    let mut m: HashMap<String, Option<String>> = HashMap::new();
+    for x in j["items"].as_object().into_iter().flat_map(|o| o.values()) {
+        let (Some(t), Some(a)) = (x["item"]["title"].as_str(), x["item"]["releaseInfo"][0]["appId"].as_str()) else { continue };
+        let a = a.to_lowercase();
+        m.entry(norm(t)).and_modify(|o| if o.as_deref() != Some(&a) { *o = None }).or_insert(Some(a.clone()));
+    }
+    m.into_iter().filter_map(|(t, a)| a.map(|a| (t, a))).collect()
 }
 
 fn epic_app_name(dir: &Path) -> Option<String> {
@@ -501,7 +541,13 @@ mod tests {
         let a = d.join("com.epicgames.eglv2\\cache\\prod\\account\\me");
         std::fs::create_dir_all(&a).unwrap();
         std::fs::write(a.join("playtime-cache.json"), r#"{"items":[{"artifactId":"Game1","totalTime":"7200"},{"artifactId":"x"}]}"#).unwrap();
-        assert_eq!(epic_times(&d).into_iter().collect::<Vec<_>>(), [("game1".to_string(), 7200)]);
+        assert_eq!(epic_times(&d).into_iter().collect::<Vec<_>>(), [("game1".to_string(), (7200, written(&a.join("playtime-cache.json"))))]);
+        let e = d.join("com.epicgames.eglv2");
+        std::fs::write(e.join("installations.jsonl"), concat!(r#"{"version":1}"#, "\n", r#"{"installationId":"1","dir":"H:\\Games\\GTAV","artifactId":"OLD","complete":false}"#, "\n",
+            r#"{"installationId":"2","dir":"H:\\Games\\Gone","artifactId":"g"}"#, "\n", r#"{"installationId":"1","dir":"H:\\Games\\GTAV","artifactId":"Game1","complete":true}"#, "\nhalf a li\n", r#"{"installationId":"2","deleted":true}"#)).unwrap();
+        assert_eq!(epic_installs(&d).into_iter().collect::<Vec<_>>(), [(norm_path("h:/games/gtav"), "game1".to_string())]);
+        std::fs::write(e.join("cache\\prod\\catalog-cache.json"), r#"{"items":{"a":{"item":{"title":"Big Game: V","releaseInfo":[{"appId":"Game1"}]}},"b":{"item":{"title":"Twin","releaseInfo":[{"appId":"x"}]}},"c":{"item":{"title":"Twin","releaseInfo":[{"appId":"y"}]}},"d":{"item":null}}}"#).unwrap();
+        assert_eq!(epic_titles(&d).into_iter().collect::<Vec<_>>(), [(norm("Big Game V"), "game1".to_string())]);
         std::fs::write(a.join("playtime-cache.json"), "broken").unwrap();
         assert!(epic_times(&d).is_empty());
         std::fs::remove_dir_all(&d).unwrap();

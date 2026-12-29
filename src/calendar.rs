@@ -43,16 +43,18 @@ fn when(s: &Slot, off: i64) -> String {
 }
 fn details(s: &Slot) -> Vec<String> {
     let mut v = vec![];
-    match s.front {
-        Some(f) if s.secs - f >= 60 => v.push(format!("{} in background", fmt_dur(s.secs - f))),
-        _ => {}
-    }
     if let Some(m) = s.launch_ms { v.push(format!("started in {}", fmt_ms(m))) }
     if !s.mates.is_empty() {
         v.push(format!("with {}", s.mates.iter().map(|(n, m)| match m { Some(m) if *m >= 1.0 => format!("{n} ({})", fmt_dur((*m * 60.0) as i64)), _ => n.clone() }).collect::<Vec<_>>().join(", ")));
     }
     v
 }
+/// The parts of a piece in the background, as seconds of its day.
+fn behind(s: &Slot, p: &Piece, off: i64) -> Vec<(i64, i64)> {
+    let z = s.start + off - p.day * 86400;
+    s.gaps().into_iter().map(|(a, b)| ((a + z).max(p.from), (b + z).min(p.to))).filter(|(a, b)| b > a).collect()
+}
+const GRAY: Color32 = Color32::from_rgb(98, 102, 118);
 pub fn round_arrow(ui: &mut Ui, right: bool, on: bool, tip: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), if on { Sense::click() } else { Sense::hover() });
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, on, tip));
@@ -83,6 +85,8 @@ impl App {
         let Some(i) = v.iter().enumerate().filter(|(_, s)| s.game == l.id).max_by_key(|(_, s)| s.id).map(|x| x.0) else { return v };
         let mut w = (*v).clone();
         w[i].secs += l.now() - l.base;
+        // Not known yet where this bit was spent, so it is not called background.
+        if let Some(f) = &mut w[i].front { *f += l.now() - l.base }
         w[i].playing = true;
         Rc::new(w)
     }
@@ -187,8 +191,11 @@ impl App {
             b.max.x = b.max.x.max(b.min.x + 4.0);
             let hot = mouse.is_some_and(|m| b.expand(1.0).contains(m));
             ui.painter().rect_filled(b, 4.0, col.gamma_multiply(if hot { 1.0 } else { 0.75 }));
+            for (x, y) in behind(s, &p, off) {
+                ui.painter().with_clip_rect(b.intersect(ui.clip_rect())).rect_filled(Rect::from_x_y_ranges(at(x)..=at(y).max(at(x) + 1.0), b.y_range()), 0.0, GRAY);
+            }
             if let Some(g) = g.filter(|_| b.width() > 24.0 && p.lanes == 1) { self.paint_icon(ui, Rect::from_center_size(pos2(b.left() + 11.0, b.center().y), Vec2::splat(15.0)), &g) }
-            if hot { tip = Some(format!("{name}\n{}\n{}", when(s, off), fmt_dur(s.secs))) }
+            if hot { tip = Some(format!("{name}\n{}\n{}", when(s, off), spent(s.secs, s.behind()))) }
         }
         if let Some(t) = tip { ui.interact(plot, ui.scope_id().with("tip"), Sense::hover()).on_hover_text_at_pointer(t); }
         if let Some(d) = go { self.open_day(d, false) }
@@ -318,6 +325,11 @@ impl App {
                 ui.painter().rect_filled(b, 8.0, PANEL.lerp_to_gamma(col, 0.26 + 0.14 * hot));
                 let q = ui.painter().with_clip_rect(b.shrink(1.0).intersect(ui.clip_rect()));
                 glow(&q, b.left_top() + vec2(26.0, 20.0), 120.0, col.gamma_multiply(0.3));
+                for (f, t) in behind(s, p, off) {
+                    let g = Rect::from_x_y_ranges(b.x_range(), y(f)..=y(t).max(y(f) + 2.0));
+                    q.rect_filled(g, 0.0, GRAY.gamma_multiply(0.62 + 0.14 * hot));
+                    for e in [g.top(), g.bottom()] { q.hline(b.x_range(), e, Stroke::new(1.0, GRAY)); }
+                }
                 ui.painter().rect_filled(Rect::from_min_size(b.min, vec2(4.0, b.height())), CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, col);
                 ui.painter().rect_stroke(b, 8.0, Stroke::new(1.0 + 0.5 * hot, col.gamma_multiply(0.45 + 0.5 * hot)), StrokeKind::Inside);
                 let wide = days == 1 && b.height() > 44.0;
@@ -341,7 +353,7 @@ impl App {
                 let more = details(s);
                 if days == 1 {
                     let short = b.height() <= 44.0;
-                    let t = format!("{}  ·  {}", when(s, off), fmt_dur(s.secs));
+                    let t = format!("{}  ·  {}", when(s, off), spent(s.secs, s.behind()));
                     if short {
                         line(tx, b.top() + 2.0, format!("{name}   {t}"), bf(13.0), TEXT);
                     } else {
@@ -352,12 +364,12 @@ impl App {
                 } else if b.width() > 50.0 {
                     let from = if b.width() > 130.0 { when(s, off) } else { fmt_ampm((s.start + off).rem_euclid(86400)) };
                     line(tx, b.top() + 3.0, name.clone(), bf(12.5), TEXT);
-                    for (i, t) in [fmt_dur(s.secs), from].into_iter().enumerate() {
+                    for (i, t) in [if b.width() > 130.0 { spent(s.secs, s.behind()) } else { fmt_dur(s.secs) }, from].into_iter().enumerate() {
                         let y = 21.0 + 16.0 * i as f32;
                         if b.height() > y + 16.0 { line(b.left() + 12.0, b.top() + y, t, FontId::proportional(12.0), if i == 0 { WARM } else { DIM }); }
                     }
                 }
-                let tip = [name, when(s, off), fmt_dur(s.secs)].into_iter().chain(more).collect::<Vec<_>>().join("\n");
+                let tip = [name, when(s, off), spent(s.secs, s.behind())].into_iter().chain(more).collect::<Vec<_>>().join("\n");
                 let resp = resp.on_hover_text(tip);
                 if can && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !rolling { open = Some(s.game) }
             }
@@ -420,13 +432,14 @@ impl App {
 
     /// Every game of the day or week, and how long on which day.
     fn day_games(&mut self, ui: &mut Ui, v: &[Slot], ps: &[Piece], days: i64) {
-        struct Sum { slot: usize, secs: i64, sessions: Vec<usize>, days: Vec<(i64, i64)> }
+        struct Sum { slot: usize, secs: i64, away: i64, sessions: Vec<usize>, days: Vec<(i64, i64)> }
         let mut l: Vec<Sum> = vec![];
         for p in ps {
             let n = p.to - p.from;
-            let i = l.iter().position(|x| v[x.slot].game == v[p.slot].game).unwrap_or_else(|| { l.push(Sum { slot: p.slot, secs: 0, sessions: vec![], days: vec![] }); l.len() - 1 });
+            let i = l.iter().position(|x| v[x.slot].game == v[p.slot].game).unwrap_or_else(|| { l.push(Sum { slot: p.slot, secs: 0, away: 0, sessions: vec![], days: vec![] }); l.len() - 1 });
             let s = &mut l[i];
             s.secs += n;
+            s.away += behind(&v[p.slot], p, utc_offset()).iter().map(|(a, b)| b - a).sum::<i64>();
             if !s.sessions.contains(&p.slot) { s.sessions.push(p.slot) }
             match s.days.last_mut() { Some(d) if d.0 == p.day => d.1 += n, _ => s.days.push((p.day, n)) }
         }
@@ -458,8 +471,9 @@ impl App {
                 fx::blend(ui.painter(), Rect::from_min_size(bar.min, vec2((bar.width() * x.secs as f32 / l[0].secs.max(1) as f32).max(4.0), 5.0)), col.gamma_multiply(0.55), col, false);
                 if can && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() { open = Some(v[x.slot].game) }
                 let n = x.sessions.len();
-                let what = if days == 1 { let mut d = vec![format!("{n} session{}", if n == 1 { "" } else { "s" })]; if n == 1 { d.extend(details(&v[x.slot])) } d.iter().map(|x| x.replace(' ', "\u{a0}")).collect::<Vec<_>>().join("  ·  ") }
+                let mut what = if days == 1 { let mut d = vec![format!("{n} session{}", if n == 1 { "" } else { "s" })]; if n == 1 { d.extend(details(&v[x.slot])) } d.iter().map(|x| x.replace(' ', "\u{a0}")).collect::<Vec<_>>().join("  ·  ") }
                     else { x.days.iter().map(|(d, s)| format!("{} {}", WEEKDAYS[weekday(*d)], fmt_dur(*s)).replace(' ', "\u{a0}")).collect::<Vec<_>>().join("  ·  ") };
+                if x.away >= 60 { what += &format!("  ·  ({} in background)", fmt_dur(x.away)).replace(' ', "\u{a0}").replace("\u{a0}\u{a0}·\u{a0}\u{a0}", "  ·  "); }
                 ui.horizontal(|ui| { ui.add_space(30.0); ui.add(Label::new(dim(what)).wrap()); });
                 ui.add_space(5.0);
             }
@@ -483,6 +497,10 @@ mod tests {
         let q: Vec<_> = p.iter().map(|p| (p.slot, p.day - 20_000, p.from, p.to, p.lane, p.lanes)).collect();
         assert_eq!(q, [(0, 0, 82800, 86400, 0, 1), (0, 1, 0, 3600, 0, 1), (1, 1, 43200, 46800, 0, 2), (2, 1, 45000, 48600, 1, 2), (3, 1, 60000, 60060, 0, 1)]);
         assert_eq!(pieces(&v, 0, 20_001, 1, 0).len(), 4, "only the asked day");
+        // Background from 11:30 PM to 12:30 AM shows on both days.
+        let a = Slot { away: vec![(1800, 5400)], ..s(d + 82800, 7200) };
+        let q = pieces(std::slice::from_ref(&a), 0, 20_000, 2, 0);
+        assert_eq!((behind(&a, &q[0], 0), behind(&a, &q[1], 0)), (vec![(84600, 86400)], vec![(0, 1800)]));
         // A short one right before another is drawn longer, so it needs room.
         assert_eq!(pieces(&[s(d, 60), s(d + 120, 600)], 0, 20_000, 1, 1800)[1].lanes, 2);
     }

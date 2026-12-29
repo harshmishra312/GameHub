@@ -15,6 +15,7 @@ mod saves;
 mod setups;
 mod shortcut;
 mod steam;
+mod steam_first;
 mod track;
 mod ui;
 mod uninstall;

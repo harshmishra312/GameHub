@@ -78,15 +78,19 @@ fn users() -> Vec<PathBuf> {
         .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().parse::<u32>().is_ok_and(|n| n > 0))).collect()
 }
 
-/// Play time Steam has already recorded: app id -> (minutes, last played).
-pub fn play_times() -> HashMap<String, (i64, i64)> {
-    let mut m: HashMap<String, (i64, i64)> = HashMap::new();
+/// Play time Steam has already recorded: app id -> (minutes, last played, when Steam wrote it down).
+pub fn play_times() -> HashMap<String, (i64, i64, i64)> {
+    let mut m: HashMap<String, (i64, i64, i64)> = HashMap::new();
     for u in users() {
+        // Taken before reading, so nothing written in between goes missing.
+        let at = crate::util::written(&u.join("config\\localconfig.vdf"));
         let Some(c) = read(u.join("config\\localconfig.vdf")) else { continue };
         let Some(a) = c.path(&["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"]) else { continue };
         for (id, v) in a.items() {
             let e = m.entry(id.clone()).or_default();
-            e.0 += v.get("Playtime").map(|x| x.num() as i64).unwrap_or(0);
+            let n = v.get("Playtime").map(|x| x.num() as i64).unwrap_or(0);
+            e.0 += n;
+            if n > 0 { e.2 = e.2.max(at) }
             e.1 = e.1.max(v.get("LastPlayed").map(|x| x.num() as i64).unwrap_or(0));
         }
     }

@@ -1,4 +1,9 @@
 **New in 0.6**
+- Settings has a "Check for updates" button.
+- Time in the background: the calendar shows it as gray stripes, and it stands in brackets behind the play time. For sessions from before this version only the length is known, so their stripe sits at the end.
+- Play time for Steam and Epic games now follows the store's own hours, plus anything you played since the store last saved them. Refresh reads them again.
+- "All time" on the dashboard includes those hours too.
+- Epic games in ordinary game folders are recognised too. If Epic has left no hours on the PC yet, Refresh says so.
 - Extract & Merge: an eye button shows the password you typed, and a space or line break copied along with it no longer gets in the way.
 - The calendar has its own background, and a picture for days when nothing was played.
 - Calendar: a page under Dashboard that shows what you played from when to when, by day or by week.

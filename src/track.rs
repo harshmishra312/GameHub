@@ -49,8 +49,21 @@ struct Active {
     /// Time as the window in front, and since when it is there now.
     front_ms: u64,
     front_from: Option<u64>,
+    /// Since when it is in the background, while `front_from` is empty.
+    away_from: u64,
+    /// Finished stretches in the background, in ms since `t0`.
+    away: Vec<(u64, u64)>,
 }
 impl Active {
+    /// Stretches in the background in seconds. A quick look elsewhere is left out, and so is
+    /// the time before the game had a window at all.
+    fn gaps(&self, t: u64) -> Vec<(i64, i64)> {
+        let end = self.ended_at.unwrap_or(t).saturating_sub(self.t0);
+        let open = self.front_from.is_none().then(|| (self.away_from.saturating_sub(self.t0), end));
+        self.away.iter().copied().chain(open)
+            .map(|(a, b)| (if a == 0 { self.launch_ms.unwrap_or(0).max(0) as u64 } else { a }, b.min(end)))
+            .filter(|(a, b)| *b >= a + 20_000).map(|(a, b)| ((a / 1000) as i64, (b / 1000) as i64)).collect()
+    }
     fn front_secs(&self, t: u64) -> Option<i64> {
         let t = self.ended_at.unwrap_or(t);
         let all = t.saturating_sub(self.t0);
@@ -188,7 +201,7 @@ impl Tracker {
             if let Some(s) = same {
                 let front_ms = s.front.unwrap_or(0).max(0) as u64 * 1000;
                 diary(&format!("still playing {}: carries on from {}s", self.games[gi].name, s.secs));
-                self.begin(Active { game: gi, session: s.id, t0: now_ms.saturating_sub(s.secs.max(0) as u64 * 1000), procs: vec![p], launch_from: None, launch_ms: s.launch_ms, ended_at: None, front_ms, front_from: (front_pid() == pid).then_some(now_ms) }, handle);
+                self.begin(Active { game: gi, session: s.id, t0: now_ms.saturating_sub(s.secs.max(0) as u64 * 1000), procs: vec![p], launch_from: None, launch_ms: s.launch_ms, ended_at: None, front_ms, front_from: (front_pid() == pid).then_some(now_ms), away_from: now_ms, away: s.away.iter().map(|(a, b)| (*a as u64 * 1000, *b as u64 * 1000)).collect() }, handle);
                 return;
             }
             let back = ((now_ms - t0.min(now_ms)) / 1000) as i64;
@@ -196,7 +209,7 @@ impl Tracker {
                 unsafe { if !handle.is_null() { CloseHandle(handle); } }
                 return;
             };
-            self.begin(Active { game: gi, session, t0, procs: vec![p], launch_from: clicked.or(started), launch_ms: None, ended_at: None, front_ms: 0, front_from: (front_pid() == pid).then_some(t0) }, handle);
+            self.begin(Active { game: gi, session, t0, procs: vec![p], launch_from: clicked.or(started), launch_ms: None, ended_at: None, front_ms: 0, front_from: (front_pid() == pid).then_some(t0), away_from: t0, away: vec![] }, handle);
             return;
         }
         self.look_after(handle);
@@ -233,10 +246,14 @@ impl Tracker {
         for a in &mut self.active {
             let on = a.procs.iter().any(|p| p.pid == pid);
             match a.front_from {
-                None if on => a.front_from = Some(t),
+                None if on => {
+                    a.front_from = Some(t);
+                    a.away.push((a.away_from.saturating_sub(a.t0), t.saturating_sub(a.t0)));
+                }
                 Some(f) if !on => {
                     a.front_ms += t.saturating_sub(f);
                     a.front_from = None;
+                    a.away_from = t;
                 }
                 _ => {}
             }
@@ -321,6 +338,7 @@ impl Tracker {
             diary(&format!("played {}: {secs}s, {} in front, start took {}{}", self.games[a.game].name, a.front_secs(t).map_or("?".into(), |s| format!("{s}s")), a.launch_ms.map_or("?".into(), fmt_ms), if secs < 15 { " (too short, not kept)" } else { "" }));
             // A few seconds is a failed start, not a session.
             let _ = if secs < 15 { self.db.delete_session(a.session) } else { self.db.update_session(a.session, secs, a.launch_ms, a.front_secs(t)) };
+            if secs >= 15 { let _ = self.db.set_away(a.session, &a.gaps(t)); }
             for p in a.procs {
                 if !p.handle.is_null() {
                     unsafe { CloseHandle(p.handle) };
@@ -347,6 +365,7 @@ impl Tracker {
         let t = awake_ms();
         for a in &self.active {
             let _ = self.db.update_session(a.session, (a.ended_at.unwrap_or(t).saturating_sub(a.t0) / 1000) as i64, a.launch_ms, a.front_secs(t));
+            let _ = self.db.set_away(a.session, &a.gaps(t));
         }
     }
 
@@ -674,7 +693,7 @@ mod tests {
         let nap = || std::thread::sleep(std::time::Duration::from_millis(600));
         let (tx, rx) = channel();
         let t0 = awake_ms();
-        let a = Active { game: 0, session: 1, t0, procs: vec![Proc { pid: 7, handle: std::ptr::null_mut() }], launch_from: None, launch_ms: None, ended_at: None, front_ms: 0, front_from: None };
+        let a = Active { game: 0, session: 1, t0, procs: vec![Proc { pid: 7, handle: std::ptr::null_mut() }], launch_from: None, launch_ms: None, ended_at: None, front_ms: 0, front_from: None, away_from: t0, away: vec![] };
         let db = Db::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
         let mut t = Tracker { db, hwnd: std::ptr::null_mut(), games: vec![], active: vec![a], pending: None, began: t0, tx, rx };
         t.focus(7);
@@ -690,5 +709,14 @@ mod tests {
         assert!((1150..1500).contains(&front), "{front}");
         assert_eq!(a.front_secs(now), Some(1));
         assert!(now - t0 >= 1750);
+        assert!(a.gaps(now).is_empty(), "short looks elsewhere");
+        // A slow start, half a minute in another window, and closed while in the background.
+        let t0 = 5000;
+        let mut b = Active { game: 0, session: 1, t0, procs: vec![], launch_from: None, launch_ms: Some(9000), ended_at: None, front_ms: 0, front_from: None, away_from: t0 + 200_000, away: vec![(0, 9500), (60_000, 90_000), (95_000, 97_000)] };
+        assert_eq!(b.gaps(t0 + 260_000), [(60, 90), (200, 260)]);
+        b.ended_at = Some(t0 + 230_000);
+        assert_eq!(b.gaps(t0 + 260_000), [(60, 90), (200, 230)]);
+        b.front_from = Some(t0);
+        assert_eq!(b.gaps(t0 + 260_000), [(60, 90)]);
     }
 }

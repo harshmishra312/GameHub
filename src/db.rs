@@ -20,6 +20,8 @@ pub struct Game {
     pub installed: bool,
     /// Counted by the store itself: Steam or Epic.
     pub steam_minutes: i64,
+    /// When the store wrote that number down.
+    pub store_at: i64,
     pub last_played: i64,
     pub dir_mtime: i64,
     /// Empty: not looked up yet. "?": looked, not known.
@@ -28,6 +30,8 @@ pub struct Game {
     pub version: String,
     /// Changes when the version has to be looked up again.
     pub ver_mark: i64,
+    /// Start Steam before this game: see `steam_first`.
+    pub steam_first: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +42,8 @@ pub struct Session {
     pub launch_ms: Option<i64>,
     /// Seconds the game was the window in front; unknown for older sessions.
     pub front: Option<i64>,
+    /// When it was in the background: from and to, in seconds since the start.
+    pub away: Vec<(i64, i64)>,
 }
 
 /// A session with its game, for the calendar.
@@ -50,9 +56,25 @@ pub struct Slot {
     pub secs: i64,
     pub launch_ms: Option<i64>,
     pub front: Option<i64>,
+    pub away: Vec<(i64, i64)>,
     pub mates: Vec<(String, Option<f64>)>,
     /// Still running.
     pub playing: bool,
+}
+
+impl Slot {
+    /// Seconds in the background.
+    pub fn behind(&self) -> i64 {
+        self.front.map_or(0, |f| (self.secs - f).max(0))
+    }
+    /// Stretches in the background. Older sessions only know how long, so theirs is one at the end.
+    pub fn gaps(&self) -> Vec<(i64, i64)> {
+        if self.away.is_empty() && self.behind() >= 60 { vec![(self.secs - self.behind(), self.secs)] } else { self.away.clone() }
+    }
+}
+/// "60-90,300-420"
+fn spans(t: &str) -> Vec<(i64, i64)> {
+    t.split(',').filter_map(|x| { let (a, b) = x.split_once('-')?; Some((a.parse().ok()?, b.parse().ok()?)) }).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -67,9 +89,31 @@ pub struct Mate {
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub secs: i64,
+    /// The part of `secs` after the store last wrote down its own number.
+    pub newer: i64,
+    /// The part of `secs` in the background, where that is known.
+    pub away: i64,
     pub sessions: i64,
     pub avg_launch: Option<i64>,
     pub last: i64,
+}
+
+impl Game {
+    /// Steam and Epic count this game themselves.
+    pub fn by_store(&self) -> bool {
+        self.steam_minutes > 0 && matches!(self.source.as_str(), "Steam" | "Epic")
+    }
+    /// Seconds played. The store's own number goes first, plus what was played since the store
+    /// wrote it down; `more` is the running session's time that is not saved yet.
+    pub fn total(&self, own: &Stats, more: i64) -> i64 {
+        let store = self.steam_minutes * 60;
+        match (self.by_store(), self.store_at > 0) {
+            (true, true) => store + own.newer + more,
+            // Read before GameHub kept that moment: never add up the same hours twice.
+            (true, false) => store.max(own.secs + more),
+            _ => own.secs + more,
+        }
+    }
 }
 
 pub struct Db(pub Connection);
@@ -79,14 +123,14 @@ fn e<E: std::fmt::Display>(x: E) -> String {
     format!("Database: {x}")
 }
 
-const COLS: &str = "id,key,name,source,install_dir,exe,launch,app_id,uninstall,size,setup_dir,save_dir,hidden,installed,steam_minutes,last_played,dir_mtime,studio,version,ver_mark";
+const COLS: &str = "id,key,name,source,install_dir,exe,launch,app_id,uninstall,size,setup_dir,save_dir,hidden,installed,steam_minutes,last_played,dir_mtime,studio,version,ver_mark,store_at,steam_first";
 
 fn game(r: &Row) -> rusqlite::Result<Game> {
     Ok(Game {
         id: r.get(0)?, key: r.get(1)?, name: r.get(2)?, source: r.get(3)?, install_dir: r.get(4)?, exe: r.get(5)?,
         launch: r.get(6)?, app_id: r.get(7)?, uninstall: r.get(8)?, size: r.get::<_, i64>(9)? as u64, setup_dir: r.get(10)?,
         save_dir: r.get(11)?, hidden: r.get(12)?, installed: r.get(13)?, steam_minutes: r.get(14)?, last_played: r.get(15)?,
-        dir_mtime: r.get(16)?, studio: r.get(17)?, version: r.get(18)?, ver_mark: r.get(19)?,
+        dir_mtime: r.get(16)?, studio: r.get(17)?, version: r.get(18)?, ver_mark: r.get(19)?, store_at: r.get(20)?, steam_first: r.get(21)?,
     })
 }
 
@@ -117,7 +161,7 @@ impl Db {
         )
         .map_err(e)?;
         // Columns added after the first version.
-        for (t, col, def) in [("games", "studio", "TEXT NOT NULL DEFAULT ''"), ("games", "version", "TEXT NOT NULL DEFAULT ''"), ("games", "ver_mark", "INTEGER NOT NULL DEFAULT 0"), ("sessions", "front", "INTEGER")] {
+        for (t, col, def) in [("games", "studio", "TEXT NOT NULL DEFAULT ''"), ("games", "version", "TEXT NOT NULL DEFAULT ''"), ("games", "ver_mark", "INTEGER NOT NULL DEFAULT 0"), ("games", "store_at", "INTEGER NOT NULL DEFAULT 0"), ("games", "steam_first", "INTEGER NOT NULL DEFAULT 0"), ("sessions", "front", "INTEGER"), ("sessions", "away", "TEXT NOT NULL DEFAULT ''")] {
             let has: i64 = c.query_row("SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2", [t, col], |r| r.get(0)).map_err(e)?;
             if has == 0 {
                 if let Err(x) = c.execute(&format!("ALTER TABLE {t} ADD COLUMN {col} {def}"), []) {
@@ -141,13 +185,15 @@ impl Db {
         t.execute("UPDATE games SET installed=0", []).map_err(e)?;
         for g in found {
             t.execute(
-                "INSERT INTO games(key,name,source,install_dir,exe,launch,app_id,uninstall,size,steam_minutes,last_played,dir_mtime,hidden,studio,version,ver_mark,installed)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,1)
+                "INSERT INTO games(key,name,source,install_dir,exe,launch,app_id,uninstall,size,steam_minutes,last_played,dir_mtime,hidden,studio,version,ver_mark,store_at,installed)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,1)
                  ON CONFLICT(key) DO UPDATE SET name=?2,source=?3,install_dir=?4,exe=?5,launch=?6,app_id=?7,uninstall=?8,
-                   size=CASE WHEN ?9>0 THEN ?9 ELSE size END, steam_minutes=MAX(steam_minutes,?10),
+                   size=CASE WHEN ?9>0 THEN ?9 ELSE size END, 
+                   steam_minutes=CASE WHEN ?10>0 OR source<>?3 THEN ?10 ELSE steam_minutes END,
+                   store_at=CASE WHEN ?10>0 OR source<>?3 THEN ?17 ELSE store_at END,
                    last_played=MAX(last_played,?11), dir_mtime=?12, studio=?14, version=?15, ver_mark=?16, installed=1",
                 params![g.key, g.name, g.source, g.install_dir, g.exe, g.launch, g.app_id, g.uninstall, g.size as i64,
-                        g.steam_minutes, g.last_played, g.dir_mtime, g.hidden, g.studio, g.version, g.ver_mark],
+                        g.steam_minutes, g.last_played, g.dir_mtime, g.hidden, g.studio, g.version, g.ver_mark, g.store_at],
             )
             .map_err(e)?;
         }
@@ -164,6 +210,9 @@ impl Db {
     pub fn set_hidden(&self, id: i64, v: bool) -> R<()> {
         self.0.execute("UPDATE games SET hidden=?2 WHERE id=?1", params![id, v]).map(|_| ()).map_err(e)
     }
+    pub fn set_steam_first(&self, id: i64, v: i64) -> R<()> {
+        self.0.execute("UPDATE games SET steam_first=?2 WHERE id=?1", params![id, v]).map(|_| ()).map_err(e)
+    }
     pub fn set_installed(&self, id: i64, v: bool) -> R<()> {
         self.0.execute("UPDATE games SET installed=?2 WHERE id=?1", params![id, v]).map(|_| ()).map_err(e)
     }
@@ -177,6 +226,10 @@ impl Db {
     pub fn update_session(&self, id: i64, secs: i64, launch: Option<i64>, front: Option<i64>) -> R<()> {
         self.0.execute("UPDATE sessions SET secs=?2,launch_ms=?3,front=?4 WHERE id=?1", params![id, secs, launch, front]).map(|_| ()).map_err(e)
     }
+    pub fn set_away(&self, id: i64, v: &[(i64, i64)]) -> R<()> {
+        let t = v.iter().map(|(a, b)| format!("{a}-{b}")).collect::<Vec<_>>().join(",");
+        self.0.execute("UPDATE sessions SET away=?2 WHERE id=?1", params![id, t]).map(|_| ()).map_err(e)
+    }
     /// The game's newest session, if the running game was already open when it was last saved:
     /// then the recorder was only restarted, and it is still the same session.
     pub fn unbroken_session(&self, game: i64, began: i64) -> Option<Session> {
@@ -187,8 +240,8 @@ impl Db {
     }
 
     pub fn sessions(&self, game: i64, limit: i64) -> R<Vec<Session>> {
-        let mut s = self.0.prepare_cached("SELECT id,start,secs,launch_ms,front FROM sessions WHERE game_id=?1 ORDER BY start DESC LIMIT ?2").map_err(e)?;
-        s.query_map(params![game, limit], |r| Ok(Session { id: r.get(0)?, start: r.get(1)?, secs: r.get(2)?, launch_ms: r.get(3)?, front: r.get(4)? }))
+        let mut s = self.0.prepare_cached("SELECT id,start,secs,launch_ms,front,away FROM sessions WHERE game_id=?1 ORDER BY start DESC LIMIT ?2").map_err(e)?;
+        s.query_map(params![game, limit], |r| Ok(Session { id: r.get(0)?, start: r.get(1)?, secs: r.get(2)?, launch_ms: r.get(3)?, front: r.get(4)?, away: spans(&r.get::<_, String>(5)?) }))
             .map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
 
@@ -201,15 +254,15 @@ impl Db {
     pub fn stats(&self, game: i64) -> R<Stats> {
         self.0
             .query_row(
-                "SELECT COALESCE(SUM(secs),0),COUNT(*),CAST(AVG(launch_ms) AS INTEGER),COALESCE(MAX(start),0) FROM sessions WHERE game_id=?1",
-                [game], |r| Ok(Stats { secs: r.get(0)?, sessions: r.get(1)?, avg_launch: r.get(2)?, last: r.get(3)? }),
+                "SELECT COALESCE(SUM(secs),0),COUNT(*),CAST(AVG(launch_ms) AS INTEGER),COALESCE(MAX(start),0),COALESCE(SUM(MAX(0,MIN(secs,start+secs-store_at))),0),COALESCE(SUM(MAX(secs-front,0)),0) FROM sessions JOIN games g ON g.id=game_id WHERE game_id=?1",
+                [game], |r| Ok(Stats { secs: r.get(0)?, sessions: r.get(1)?, avg_launch: r.get(2)?, last: r.get(3)?, newer: r.get(4)?, away: r.get(5)? }),
             )
             .map_err(e)
     }
 
     pub fn all_stats(&self) -> R<std::collections::HashMap<i64, Stats>> {
-        let mut s = self.0.prepare_cached("SELECT game_id,SUM(secs),COUNT(*),CAST(AVG(launch_ms) AS INTEGER),MAX(start) FROM sessions GROUP BY game_id").map_err(e)?;
-        s.query_map([], |r| Ok((r.get(0)?, Stats { secs: r.get(1)?, sessions: r.get(2)?, avg_launch: r.get(3)?, last: r.get(4)? }))).map_err(e)?.collect::<Result<_, _>>().map_err(e)
+        let mut s = self.0.prepare_cached("SELECT game_id,SUM(secs),COUNT(*),CAST(AVG(launch_ms) AS INTEGER),MAX(start),SUM(MAX(0,MIN(secs,start+secs-store_at))),COALESCE(SUM(MAX(secs-front,0)),0) FROM sessions JOIN games g ON g.id=game_id GROUP BY game_id").map_err(e)?;
+        s.query_map([], |r| Ok((r.get(0)?, Stats { secs: r.get(1)?, sessions: r.get(2)?, avg_launch: r.get(3)?, last: r.get(4)?, newer: r.get(5)?, away: r.get(6)? }))).map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
 
     /// Adds `minutes` to a friend for a session; `None` means "was there, length unknown".
@@ -238,18 +291,18 @@ impl Db {
         s.query_map([], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
 
-    /// Per game: (name, seconds, sessions, average start time). Copies of one game are added together by the caller.
-    pub fn totals(&self, since: i64) -> R<Vec<(String, i64, i64, Option<i64>)>> {
+    /// Per game: (name, seconds, sessions, average start time, seconds in the background). Copies of one game are added together by the caller.
+    pub fn totals(&self, since: i64) -> R<Vec<(String, i64, i64, Option<i64>, i64)>> {
         let mut s = self.0.prepare_cached(
-            "SELECT g.name,SUM(s.secs),COUNT(*),CAST(AVG(s.launch_ms) AS INTEGER) FROM sessions s JOIN games g ON g.id=s.game_id
+            "SELECT g.name,SUM(s.secs),COUNT(*),CAST(AVG(s.launch_ms) AS INTEGER),COALESCE(SUM(MAX(s.secs-s.front,0)),0) FROM sessions s JOIN games g ON g.id=s.game_id
              WHERE s.start>=?1 GROUP BY g.name COLLATE NOCASE ORDER BY 2 DESC").map_err(e)?;
-        s.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)
+        s.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
     /// Every session that touches this time, oldest first, with who was there.
     pub fn slots(&self, from: i64, to: i64) -> R<Vec<Slot>> {
-        let mut s = self.0.prepare_cached("SELECT s.id,s.game_id,g.name,s.start,s.secs,s.launch_ms,s.front FROM sessions s JOIN games g ON g.id=s.game_id
+        let mut s = self.0.prepare_cached("SELECT s.id,s.game_id,g.name,s.start,s.secs,s.launch_ms,s.front,s.away FROM sessions s JOIN games g ON g.id=s.game_id
              WHERE s.start<?2 AND s.start+MAX(s.secs,1)>?1 ORDER BY s.start").map_err(e)?;
-        let mut v: Vec<Slot> = s.query_map([from, to], |r| Ok(Slot { id: r.get(0)?, game: r.get(1)?, name: r.get(2)?, start: r.get(3)?, secs: r.get(4)?, launch_ms: r.get(5)?, front: r.get(6)?, mates: vec![], playing: false }))
+        let mut v: Vec<Slot> = s.query_map([from, to], |r| Ok(Slot { id: r.get(0)?, game: r.get(1)?, name: r.get(2)?, start: r.get(3)?, secs: r.get(4)?, launch_ms: r.get(5)?, front: r.get(6)?, away: spans(&r.get::<_, String>(7)?), mates: vec![], playing: false }))
             .map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
         for x in &mut v { x.mates = self.session_mates(x.id).unwrap_or_default() }
         Ok(v)
@@ -313,19 +366,51 @@ mod tests {
         d.store_scan(&[g("a"), g("b")]).unwrap();
         let a = d.games().unwrap()[0].id;
         d.set_hidden(a, true).unwrap();
+        d.set_steam_first(a, 2).unwrap();
         d.set_text(a, "setup_dir", "X").unwrap();
         let s = d.start_session(a, 1000).unwrap();
         d.update_session(s, 120, Some(4000), Some(90)).unwrap();
         // The game opened at 1003 and never closed: same session. Opened after the last save: a new one.
         assert_eq!(d.unbroken_session(a, 1003).map(|x| (x.id, x.secs, x.front)), Some((s, 120, Some(90))));
         assert!(d.unbroken_session(a, 1121).is_none());
+        // Only the length of the background time is known, then also when it was.
+        let slot = |d: &Db| d.slots(0, 5000).unwrap().remove(0);
+        assert_eq!((slot(&d).behind(), slot(&d).gaps(), d.stats(a).unwrap().away, d.totals(0).unwrap()[0].4), (30, vec![], 30, 30));
+        d.update_session(s, 120, Some(4000), Some(50)).unwrap();
+        assert_eq!(slot(&d).gaps(), [(50, 120)]);
+        d.set_away(s, &[(10, 40), (60, 100)]).unwrap();
+        assert_eq!((slot(&d).gaps(), d.sessions(a, 1).unwrap()[0].away.len(), d.all_stats().unwrap()[&a].away), (vec![(10, 40), (60, 100)], 2, 70));
+        d.update_session(s, 120, Some(4000), Some(90)).unwrap();
         d.store_scan(&[g("b")]).unwrap();
         let v = d.games().unwrap();
         assert!(!v[0].installed && v[1].installed);
         assert_eq!(d.stats(a).unwrap().secs, 120);
         d.store_scan(&[g("a"), g("b")]).unwrap();
         let v = d.games().unwrap();
-        assert!(v[0].installed && v[0].hidden && v[0].setup_dir == "X");
+        assert!(v[0].installed && v[0].hidden && v[0].setup_dir == "X" && v[0].steam_first == 2);
+    }
+    #[test]
+    fn the_store_counts_first() {
+        let mut d = Db::init(Connection::open_in_memory().unwrap()).unwrap();
+        let steam = |m, at| Game { source: "Steam".into(), steam_minutes: m, store_at: at, ..g("a") };
+        let total = |d: &Db| { let x = d.games().unwrap().remove(0); assert_eq!(d.stats(x.id).unwrap().newer, d.all_stats().unwrap()[&x.id].newer); x.total(&d.stats(x.id).unwrap(), 5) };
+        d.store_scan(&[steam(100, 10_000)]).unwrap();
+        // One session Steam knows, one that was half over when Steam saved, one after that.
+        for (start, secs) in [(1_000, 2_000), (9_000, 2_000), (20_000, 600)] {
+            let s = d.start_session(1, start).unwrap();
+            d.update_session(s, secs, None, None).unwrap();
+        }
+        assert_eq!(total(&d), 6_000 + 1_000 + 600 + 5);
+        // Steam has caught up. Its number counts even when GameHub's own is higher.
+        d.store_scan(&[steam(50, 30_000)]).unwrap();
+        assert_eq!(total(&d), 3_000 + 5);
+        // Steam's file could not be read: its last number stays.
+        d.store_scan(&[steam(0, 0)]).unwrap();
+        assert_eq!(total(&d), 3_000 + 5);
+        // The same folder is no Steam game any more.
+        d.store_scan(&[g("a")]).unwrap();
+        assert_eq!(total(&d), 4_600 + 5);
+        assert_eq!(steam(10, 0).total(&Stats { secs: 700, newer: 700, ..Default::default() }, 0), 700);
     }
     #[test]
     fn mates_add_up() {
