@@ -162,6 +162,8 @@ struct Extract {
     /// The person chose the source, so a new download does not replace it.
     chosen: bool,
     pw: String,
+    /// The password is readable. Never kept: it is hidden again the next time.
+    show_pw: bool,
     remember: bool,
     running: Option<Arc<AtomicBool>>,
     log: Vec<String>,
@@ -531,9 +533,8 @@ fn folder_button(ui: &mut Ui) -> bool {
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 /// An open eye: shown in the library. Crossed out: hidden from it.
-fn eye_button(ui: &mut Ui, hidden: bool) -> bool {
+fn eye_button(ui: &mut Ui, hidden: bool, t: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
-    let t = if hidden { "Show in library" } else { "Hide from library" };
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, t));
     let hot = resp.hovered() || resp.has_focus();
     let (p, c) = (ui.painter(), r.center());
@@ -706,7 +707,7 @@ impl App {
         let mut a = App {
             db, games: vec![], stats: HashMap::new(), page: Page::Library, rx, icon_tx, icons: asked.into_iter().map(|i| (i, None)).collect(), tints: HashMap::new(), blended: false, banner: (top, None),
             search: String::new(), show: place.show.clone(), sort: Sort::from(&place.sort), setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, week: vec![], art: art.into_iter().map(|n| (n, None)).collect(), scanning: true, view: None, dash: None,
-            ex: Extract { source: String::new(), chosen: false, remember: !pw.is_empty(), pw, running: None, log: vec![], progress: None, end: None },
+            ex: Extract { source: String::new(), chosen: false, remember: !pw.is_empty(), pw, show_pw: false, running: None, log: vec![], progress: None, end: None },
             wiz: None, toast: None, updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, live: None, asked: None, days: place.dash_days.unwrap_or(30), dash_weeks: place.dash_weeks, strip_day: None, cal_week: place.cal_week, cal_day: App::today(), cal_month: { let c = civil(App::today()); (c.0, c.1) }, cal_jump: place.page != "calendar" || place.scroll <= 0.0, cal: HashMap::new(), hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), searches: place.searches.clone(), search_open: false, at: 0.0, restore: Some(place.scroll).filter(|s| *s > 0.0), filling: false, backdrop: (None, None), moved: None, place, bg, set,
         };
         a.reload();
@@ -1219,7 +1220,7 @@ impl App {
             ui.spacing_mut().item_spacing.y = 5.0;
             ui.label(RichText::new(small).color(WARM).size(13.5));
             ui.allocate_ui_with_layout(vec2(ui.available_width(), if full { 38.0 } else { 34.0 }), Layout::left_to_right(Align::Center), |ui| {
-                if full { hit.eye = eye_button(ui, g.hidden); }
+                if full { hit.eye = eye_button(ui, g.hidden, if g.hidden { "Show in library" } else { "Hide from library" }); }
                 ui.add(Label::new(bold(&g.name, 30.0)).truncate());
             });
             ui.label(dim(line));
@@ -1912,7 +1913,8 @@ impl App {
                     Grid::new("exo").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                         ui.label("Password");
                         ui.horizontal(|ui| {
-                            field(ui, TextEdit::singleline(&mut self.ex.pw).password(true).desired_width(280.0).margin(vec2(10.0, 7.0)));
+                            field(ui, TextEdit::singleline(&mut self.ex.pw).password(!self.ex.show_pw).desired_width(280.0).margin(vec2(10.0, 7.0)));
+                            if eye_button(ui, !self.ex.show_pw, if self.ex.show_pw { "Hide the password" } else { "Show the password" }) { self.ex.show_pw = !self.ex.show_pw }
                             ui.checkbox(&mut self.ex.remember, "Remember it").on_hover_text("Stored encrypted; only your Windows account on this PC can read it");
                         });
                         ui.end_row();
@@ -1945,7 +1947,7 @@ impl App {
                     note(ui, GOOD, &format!("Done. The game is in {}", p.display()));
                     if ui.button("Open folder").clicked() { let _ = shell_open(&p.to_string_lossy(), "", ""); }
                 }
-                Some(Err(Fail::WrongPassword(n))) => note(ui, WARN, &format!("That password doesn't open {n}. Correct it above and try again.")),
+                Some(Err(Fail::WrongPassword(n))) => note(ui, WARN, &format!("Wrong password for {n}. Click the eye beside the password to see what was typed.")),
                 Some(Err(Fail::Cancelled)) => note(ui, WARN, "Cancelled."),
                 Some(Err(Fail::Other(e))) => note(ui, BAD, e),
                 None => {}

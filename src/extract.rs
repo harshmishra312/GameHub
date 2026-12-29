@@ -219,11 +219,29 @@ fn merge_base(dest: &Path, files: &[String]) -> PathBuf {
     best.1
 }
 
+/// Copied passwords often bring a space, a line break or invisible characters along.
+fn tidy(pw: &str) -> String {
+    pw.replace(|c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}'), "").trim().to_string()
+}
+
+/// Tries the password exactly as given, and only if that is refused without what copying added.
 pub fn run(job: &Job, cancel: &Arc<AtomicBool>, tx: &dyn Fn(Msg)) -> Result<PathBuf, Fail> {
+    let clean = tidy(&job.password);
+    match attempt(job, &job.password, cancel, tx) {
+        Err(Fail::WrongPassword(_)) if clean != job.password => {
+            tx(Msg::Log("Trying the password without the spaces around it…".into()));
+            attempt(job, &clean, cancel, tx)
+        }
+        r => r,
+    }
+}
+
+fn attempt(job: &Job, pw: &str, cancel: &Arc<AtomicBool>, tx: &dyn Fn(Msg)) -> Result<PathBuf, Fail> {
     let log = |s: String| tx(Msg::Log(s));
-    let r = Run { exe: seven_zip()?, pw: &job.password, cancel, tx };
-    if job.password.contains(['\n', '\r']) {
-        return Err(Fail::Other("The password contains a line break.".into()));
+    let r = Run { exe: seven_zip()?, pw, cancel, tx };
+    // A line break would end the password early in 7-Zip's input.
+    if pw.contains(['\n', '\r']) {
+        return Err(Fail::WrongPassword(job.source.file_name().unwrap_or_default().to_string_lossy().into_owned()));
     }
     let list: Vec<(usize, PathBuf)> = if job.source.is_file() { vec![(0, job.source.clone())] } else if job.source.is_dir() { archives_in(&job.source) } else { return Err(Fail::Other("That download no longer exists.".into())) };
     if list.is_empty() {
@@ -442,6 +460,32 @@ mod tests {
         put(t.join("p/data/x"), "5");
         assert_eq!(s("Flat", None), t.join("Flat"));
         assert_eq!((read("Flat/a.exe"), read("Flat/data/x")), ("4".into(), "5".into()));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// A downloaded folder: the locked game, and a locked fix in a folder of its own beside it.
+    #[test]
+    fn folder_download() {
+        if std::env::var("GAMEHUB_7Z").is_err() { return }
+        let t = std::env::temp_dir().join(format!("gh-fold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        put(t.join("w/Safe TV/game.exe"), "old");
+        put(t.join("w/Safe TV/keep.txt"), "keep");
+        put(t.join("i/game.exe"), "NEW");
+        put(t.join("i/fix.dll"), "fix");
+        let src = t.join("Safe-TV");
+        std::fs::create_dir_all(src.join("Fix Repair")).unwrap();
+        sh(&t.join("w"), &["a", "../Safe-TV/Safe-TV.v1.7z", "Safe TV", "-ppa ss w1", "-mhe=on"]);
+        sh(&t.join("i"), &["a", "../Safe-TV/Fix Repair/Fix.7z", "game.exe", "fix.dll", "-ppa ss w1", "-mhe=on"]);
+        let out = t.join("out");
+        assert_eq!(go(&src, &out, "nope"), Err(Fail::WrongPassword("Safe-TV.v1.7z".into())));
+        assert_eq!(go(&src, &out, "pa  ss w1"), Err(Fail::WrongPassword("Safe-TV.v1.7z".into())), "spaces inside count");
+        // Copied along with a space, a line break and an invisible character.
+        let d = go(&src, &out, " \u{feff}pa ss w1\u{200b} \r\n").unwrap();
+        let read = |p: &str| std::fs::read_to_string(d.join(p)).unwrap();
+        assert_eq!((read("game.exe"), read("fix.dll"), read("keep.txt")), ("NEW".into(), "fix".into(), "keep".into()));
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+        assert!(src.join("Fix Repair/Fix.7z").is_file(), "the download is never touched");
         std::fs::remove_dir_all(&t).unwrap();
     }
 

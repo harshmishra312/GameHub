@@ -1,4 +1,5 @@
 **New in 0.6**
+- Extract & Merge: an eye button shows the password you typed, and a space or line break copied along with it no longer gets in the way.
 - The calendar has its own background, and a picture for days when nothing was played.
 - Calendar: a page under Dashboard that shows what you played from when to when, by day or by week.
 - The dashboard has a small calendar too. Its arrows slide to the last 18 weeks and back, and a click on a bar in the chart shows that day.
