@@ -16,6 +16,8 @@ pub const NEVER: i64 = 2;
 
 /// Steam may update itself first, or ask for a password.
 const PATIENCE: Duration = Duration::from_secs(180);
+/// Steam leaves for a moment when it updates itself. Gone for longer means somebody closed it.
+const GONE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum State {
@@ -30,18 +32,24 @@ pub enum State {
 pub fn state() -> State {
     let Some(root) = crate::steam::root() else { return State::Off };
     let key = if std::env::var_os("GAMEHUB_FAKE_STEAM").is_some() { "Software\\GameHubTest\\ActiveProcess" } else { "Software\\Valve\\Steam\\ActiveProcess" };
-    let Ok(k) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(key) else { return State::Off };
-    let n = |v: &str| k.get_value::<u32, _>(v).unwrap_or(0);
+    let k = RegKey::predef(HKEY_CURRENT_USER).open_subkey(key).ok();
+    let n = |v: &str| k.as_ref().and_then(|k| k.get_value::<u32, _>(v).ok()).unwrap_or(0);
     let alive = n("pid") != 0 && crate::track::process_path(n("pid")).is_some_and(|p| np(Path::new(&p)) == np(&root.join("steam.exe")));
     match (alive, n("ActiveUser") != 0) {
-        (false, _) => State::Off,
+        // It opens its sign-in window before it writes anything down.
+        (false, _) => if open(&root) { State::Opening } else { State::Off },
         (true, false) => State::Opening,
         (true, true) => State::Ready,
     }
 }
 
+fn open(root: &Path) -> bool {
+    let p = np(&root.join("steam.exe"));
+    crate::track::processes().iter().any(|(_, x)| np(Path::new(x)) == p)
+}
+
 /// Part of this version or not.
-const ON: bool = false;
+const ON: bool = true;
 pub fn offered(g: &Game) -> bool {
     ON && applies(g)
 }
@@ -123,17 +131,21 @@ pub fn get_ready(go_on: impl Fn() -> bool) -> Result<bool, String> {
         // Quietly in the background. If it is open without anyone signed in, its window has to come up.
         shell_open(&root.join("steam.exe").to_string_lossy(), if first == State::Off { "-silent" } else { "" }, &root.to_string_lossy())?;
     }
-    let r = wait(state, go_on, PATIENCE, Duration::from_millis(500));
+    let r = wait(state, go_on, PATIENCE, GONE, Duration::from_millis(500));
     // Signed in is a moment before games are let in.
     if r == Ok(true) && first != State::Ready { std::thread::sleep(Duration::from_secs(2)) }
     r
 }
 
-fn wait(mut now: impl FnMut() -> State, go_on: impl Fn() -> bool, limit: Duration, step: Duration) -> Result<bool, String> {
+fn wait(mut now: impl FnMut() -> State, go_on: impl Fn() -> bool, limit: Duration, gone: Duration, step: Duration) -> Result<bool, String> {
     let t = Instant::now();
+    // When it was last seen open.
+    let mut seen: Option<Instant> = None;
     loop {
         if !go_on() { return Ok(false) }
         let s = now();
+        if s != State::Off { seen = Some(Instant::now()) }
+        if seen.is_some_and(|x| x.elapsed() >= gone) { return Err("Steam was closed, so the game was not started.".into()) }
         if s == State::Ready { return Ok(true) }
         if t.elapsed() >= limit {
             return Err(if s == State::Opening { "Steam is open, but nobody is signed in. Sign in, then press Play again." } else { "Steam didn't start. Open it yourself, then press Play again." }.into());
@@ -149,11 +161,16 @@ mod tests {
     fn waits_for_the_sign_in() {
         let ms = Duration::from_millis;
         let mut v = vec![State::Ready, State::Opening, State::Opening, State::Off];
-        assert_eq!(wait(|| v.pop().unwrap(), || true, ms(5000), ms(1)), Ok(true));
+        assert_eq!(wait(|| v.pop().unwrap(), || true, ms(5000), ms(5000), ms(1)), Ok(true));
         assert!(v.is_empty());
-        assert!(wait(|| State::Opening, || true, ms(5), ms(1)).unwrap_err().contains("signed in"));
-        assert!(wait(|| State::Off, || true, ms(5), ms(1)).unwrap_err().contains("didn't start"));
-        assert_eq!(wait(|| State::Ready, || false, ms(5), ms(1)), Ok(false));
+        assert!(wait(|| State::Opening, || true, ms(5), ms(5000), ms(1)).unwrap_err().contains("signed in"));
+        assert!(wait(|| State::Off, || true, ms(5), ms(1), ms(1)).unwrap_err().contains("didn't start"));
+        // Closed at the sign-in window: give up at once. Back after an update: carry on.
+        let mut n = 0;
+        assert!(wait(|| { n += 1; if n < 4 { State::Opening } else { State::Off } }, || true, ms(60_000), ms(20), ms(1)).unwrap_err().contains("closed"));
+        let mut v = vec![State::Ready, State::Opening, State::Off, State::Off, State::Opening];
+        assert_eq!(wait(|| v.pop().unwrap(), || true, ms(60_000), ms(5000), ms(1)), Ok(true));
+        assert_eq!(wait(|| State::Ready, || false, ms(5), ms(5), ms(1)), Ok(false));
     }
     #[test]
     fn looks_next_to_the_game() {

@@ -1002,7 +1002,7 @@ impl App {
         if let Some(g) = self.game(id).cloned() {
             if self.last_backup.0 != id { self.last_backup = (id, None) }
             let root = self.set.backup_dir.clone();
-            if crate::steam_first::offered(&g) {
+            if crate::steam_first::offered(&g) && !self.needs_steam.contains_key(&id) {
                 let g = g.clone();
                 self.bg.run(move || Ev::NeedsSteam(id, crate::steam_first::wants_steam(&g)));
             }

@@ -1,4 +1,5 @@
 **New in 0.6**
+- Games that run from their EXE but need Steam: Play starts Steam first if it isn't running, then opens the game by itself once Steam is ready. GameHub works out which games need it; "Start Steam first" on a game's page changes it. If you close Steam instead of signing in, the game is not started.
 - Settings has a "Check for updates" button.
 - Time in the background: the calendar shows it as gray stripes, and it stands in brackets behind the play time. For sessions from before this version only the length is known, so their stripe sits at the end.
 - Play time for Steam and Epic games now follows the store's own hours, plus anything you played since the store last saved them. Refresh reads them again.
