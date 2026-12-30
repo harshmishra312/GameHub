@@ -1,4 +1,7 @@
 **New in 0.6**
+- Background time was far too long for some games, such as GTA V, when Windows didn't announce that the game was back in front. GameHub now checks that itself while a game runs. Sessions from before stay as they were recorded.
+- Launchers and tools that GameHub hides by itself, such as the Rockstar Games Launcher, no longer count as a game being played.
+- The dashboard has "Today".
 - Games that run from their EXE but need Steam: Play starts Steam first if it isn't running, then opens the game by itself once Steam is ready. GameHub works out which games need it; "Start Steam first" on a game's page changes it. If you close Steam instead of signing in, the game is not started.
 - Settings has a "Check for updates" button.
 - Time in the background: the calendar shows it as gray stripes, and it stands in brackets behind the play time. For sessions from before this version only the length is known, so their stripe sits at the end.

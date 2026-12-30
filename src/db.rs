@@ -170,6 +170,9 @@ impl Db {
                 }
             }
         }
+        // What counts as play: everything except hidden launchers and tools.
+        let tools: Vec<String> = crate::library::NOT_GAMES.iter().map(|n| format!("name LIKE '%{n}%'")).collect();
+        c.execute_batch(&format!("CREATE TEMP VIEW IF NOT EXISTS plays AS SELECT * FROM sessions WHERE game_id NOT IN (SELECT id FROM games WHERE hidden=1 AND ({}))", tools.join(" OR "))).map_err(e)?;
         Ok(Db(c))
     }
 
@@ -261,7 +264,7 @@ impl Db {
     }
 
     pub fn all_stats(&self) -> R<std::collections::HashMap<i64, Stats>> {
-        let mut s = self.0.prepare_cached("SELECT game_id,SUM(secs),COUNT(*),CAST(AVG(launch_ms) AS INTEGER),MAX(start),SUM(MAX(0,MIN(secs,start+secs-store_at))),COALESCE(SUM(MAX(secs-front,0)),0) FROM sessions JOIN games g ON g.id=game_id GROUP BY game_id").map_err(e)?;
+        let mut s = self.0.prepare_cached("SELECT game_id,SUM(secs),COUNT(*),CAST(AVG(launch_ms) AS INTEGER),MAX(start),SUM(MAX(0,MIN(secs,start+secs-store_at))),COALESCE(SUM(MAX(secs-front,0)),0) FROM plays JOIN games g ON g.id=game_id GROUP BY game_id").map_err(e)?;
         s.query_map([], |r| Ok((r.get(0)?, Stats { secs: r.get(1)?, sessions: r.get(2)?, avg_launch: r.get(3)?, last: r.get(4)?, newer: r.get(5)?, away: r.get(6)? }))).map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
 
@@ -294,13 +297,30 @@ impl Db {
     /// Per game: (name, seconds, sessions, average start time, seconds in the background). Copies of one game are added together by the caller.
     pub fn totals(&self, since: i64) -> R<Vec<(String, i64, i64, Option<i64>, i64)>> {
         let mut s = self.0.prepare_cached(
-            "SELECT g.name,SUM(s.secs),COUNT(*),CAST(AVG(s.launch_ms) AS INTEGER),COALESCE(SUM(MAX(s.secs-s.front,0)),0) FROM sessions s JOIN games g ON g.id=s.game_id
+            "SELECT g.name,SUM(s.secs),COUNT(*),CAST(AVG(s.launch_ms) AS INTEGER),COALESCE(SUM(MAX(s.secs-s.front,0)),0) FROM plays s JOIN games g ON g.id=s.game_id
              WHERE s.start>=?1 GROUP BY g.name COLLATE NOCASE ORDER BY 2 DESC").map_err(e)?;
-        s.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)
+        let mut v: Vec<(String, i64, i64, Option<i64>, i64)> = s.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+        for (name, secs, away) in self.carried(since) {
+            match v.iter_mut().find(|x| x.0.eq_ignore_ascii_case(&name)) {
+                Some(x) => { x.1 += secs; x.2 += 1; x.4 += away }
+                None => v.push((name, secs, 1, None, away)),
+            }
+        }
+        v.sort_by_key(|x| -x.1);
+        Ok(v)
+    }
+    /// Sessions already running when a period began: (name, seconds, seconds in the background) of the part inside it.
+    fn carried(&self, since: i64) -> Vec<(String, i64, i64)> {
+        if since <= 0 { return vec![] }
+        self.slots(since, since + 1).unwrap_or_default().into_iter().filter(|s| s.start < since).map(|s| {
+            let cut = since - s.start;
+            let away = s.gaps().iter().map(|(a, b)| (b - (*a).max(cut)).max(0)).sum();
+            (s.name, s.secs - cut, away)
+        }).collect()
     }
     /// Every session that touches this time, oldest first, with who was there.
     pub fn slots(&self, from: i64, to: i64) -> R<Vec<Slot>> {
-        let mut s = self.0.prepare_cached("SELECT s.id,s.game_id,g.name,s.start,s.secs,s.launch_ms,s.front,s.away FROM sessions s JOIN games g ON g.id=s.game_id
+        let mut s = self.0.prepare_cached("SELECT s.id,s.game_id,g.name,s.start,s.secs,s.launch_ms,s.front,s.away FROM plays s JOIN games g ON g.id=s.game_id
              WHERE s.start<?2 AND s.start+MAX(s.secs,1)>?1 ORDER BY s.start").map_err(e)?;
         let mut v: Vec<Slot> = s.query_map([from, to], |r| Ok(Slot { id: r.get(0)?, game: r.get(1)?, name: r.get(2)?, start: r.get(3)?, secs: r.get(4)?, launch_ms: r.get(5)?, front: r.get(6)?, away: spans(&r.get::<_, String>(7)?), mates: vec![], playing: false }))
             .map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
@@ -317,7 +337,7 @@ impl Db {
         let today = (crate::util::now() + off) / 86400;
         let mut v: Vec<(i64, i64)> = (today - days + 1..=today).map(|d| (d * 86400 - off, 0)).collect();
         let first = today - days + 1;
-        let mut s = self.0.prepare_cached("SELECT start,secs FROM sessions WHERE start+secs>?1 AND (?2=0 OR game_id=?2)").map_err(e)?;
+        let mut s = self.0.prepare_cached("SELECT start,secs FROM plays WHERE start+secs>?1 AND (?2=0 OR game_id=?2)").map_err(e)?;
         let rows = s.query_map(params![first * 86400 - off, game], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(e)?;
         // Play past midnight counts for both days.
         for (d, a, b) in rows.flatten().flat_map(|(t, n)| crate::util::split_days(t, n, off)) {
@@ -327,8 +347,8 @@ impl Db {
     }
     pub fn mates(&self, since: i64) -> R<Vec<Mate>> {
         let mut s = self.0.prepare_cached(
-            "SELECT m.name,g.name,COUNT(*),COALESCE(SUM(m.minutes),0),MAX(s.start) FROM mates m JOIN sessions s ON s.id=m.session_id
-             JOIN games g ON g.id=s.game_id WHERE s.start>=?1 GROUP BY m.friend,g.name ORDER BY 4 DESC,5 DESC").map_err(e)?;
+            "SELECT m.name,g.name,COUNT(*),COALESCE(SUM(m.minutes),0),MAX(s.start) FROM mates m JOIN plays s ON s.id=m.session_id
+             JOIN games g ON g.id=s.game_id WHERE s.start+s.secs>?1 GROUP BY m.friend,g.name ORDER BY 4 DESC,5 DESC").map_err(e)?;
         s.query_map([since], |r| Ok(Mate { name: r.get(0)?, game: r.get(1)?, sessions: r.get(2)?, minutes: r.get(3)?, last: r.get(4)? }))
             .map_err(e)?.collect::<Result<_, _>>().map_err(e)
     }
@@ -347,10 +367,11 @@ impl Db {
     }
     /// (seconds in front, seconds in the background) where it is known.
     pub fn front_split(&self, since: i64) -> (i64, i64) {
-        self.0.query_row("SELECT COALESCE(SUM(front),0),COALESCE(SUM(MAX(secs-front,0)),0) FROM sessions WHERE front IS NOT NULL AND start>=?1", [since], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or((0, 0))
+        let (f, b) = self.0.query_row("SELECT COALESCE(SUM(front),0),COALESCE(SUM(MAX(secs-front,0)),0) FROM plays WHERE front IS NOT NULL AND start>=?1", [since], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or((0, 0));
+        self.carried(since).iter().fold((f, b), |(f, b), x| (f + x.1 - x.2, b + x.2))
     }
     pub fn first_session(&self) -> Option<i64> {
-        self.0.query_row("SELECT MIN(start) FROM sessions", [], |r| r.get(0)).optional().ok().flatten().flatten()
+        self.0.query_row("SELECT MIN(start) FROM plays", [], |r| r.get(0)).optional().ok().flatten().flatten()
     }
 }
 
@@ -434,5 +455,27 @@ mod tests {
         assert_eq!(d.per_day(2).unwrap().iter().map(|x| x.1).collect::<Vec<_>>(), [300, 600]);
         let v = d.slots(t, t + 86400).unwrap();
         assert_eq!(v.iter().map(|x| (x.id, x.mates.len())).collect::<Vec<_>>(), [(n, 0), (s, 1)]);
+    }
+    #[test]
+    fn launchers_and_midnight() {
+        let mut d = Db::init(Connection::open_in_memory().unwrap()).unwrap();
+        let mut l = g("Rockstar Games Launcher");
+        l.hidden = true;
+        d.store_scan(&[g("GTA"), l]).unwrap();
+        let id = |n: &str| d.games().unwrap().iter().find(|g| g.name == n).unwrap().id;
+        let (a, l) = (id("GTA"), id("Rockstar Games Launcher"));
+        // Starts 100 s before the period and runs 1000 s, of which 50..300 in the background.
+        let s = d.start_session(a, 9_900).unwrap();
+        d.update_session(s, 1000, None, Some(750)).unwrap();
+        d.set_away(s, &[(50, 300)]).unwrap();
+        let x = d.start_session(l, 10_000).unwrap();
+        d.update_session(x, 1000, None, Some(0)).unwrap();
+        assert_eq!(d.totals(10_000).unwrap(), [("GTA".to_string(), 900, 1, None, 200)]);
+        assert_eq!(d.front_split(10_000), (700, 200));
+        assert_eq!(d.totals(0).unwrap(), [("GTA".to_string(), 1000, 1, None, 250)]);
+        assert_eq!(d.slots(9_000, 12_000).unwrap().len(), 1);
+        // Shown on purpose: it counts again, nothing was thrown away.
+        d.set_hidden(l, false).unwrap();
+        assert_eq!(d.totals(0).unwrap().len(), 2);
     }
 }

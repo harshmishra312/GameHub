@@ -52,6 +52,13 @@ fn mtime(p: &Path) -> i64 {
 }
 
 /// Programs that ship with games but are never the game.
+/// Launchers and tools: hidden from the start, and while hidden their time is not counted.
+pub const NOT_GAMES: [&str; 15] = ["mod manager", "modding", "moding", "games launcher", "wallpaper engine", "fix repair", "soundtrack", "dedicated server", "ubisoft connect", "ubisoft game launcher", "battle.net", "ea desktop", "gog galaxy", "riot client", "social club"];
+pub fn counts(g: &Game) -> bool {
+    let l = g.name.to_lowercase();
+    !(g.hidden && NOT_GAMES.iter().any(|x| l.contains(x)))
+}
+
 pub fn is_helper_exe(stem: &str) -> bool {
     let s = stem.to_lowercase();
     ["unins", "setup", "install", "crash", "redist", "dxweb", "dotnet", "oalinst", "prereq", "cefprocess", "subprocess", "helper", "7z", "report", "touchup", "cleanup", "activation", "updater", "patcher", "vc_", "vcredist", "quicksfv", "python", "ffmpeg", "bepinex", "notification", "webhelper", "diagnostic", "benchmark"]
@@ -343,7 +350,7 @@ pub fn scan(s: &Settings, old: &[Game], from: &HashMap<String, String>) -> Scan 
             k => k,
         };
         let l = g.name.to_lowercase();
-        g.hidden |= ["mod manager", "modding", "moding", "games launcher", "wallpaper engine", "fix repair", "soundtrack", "dedicated server"].iter().any(|x| l.contains(x));
+        g.hidden |= NOT_GAMES.iter().any(|x| l.contains(x));
         if let (false, Some(e)) = (f.named, known_as) {
             // Same letters, nicer spelling ("REPO" -> "R.E.P.O."), or a folder name that belongs to one game only.
             if !g.hidden && (norm(&e.title) == norm(&g.name) || !entries.iter().any(|x| x.dir == g.key)) {

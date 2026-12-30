@@ -29,6 +29,7 @@ const T_ALIVE: usize = 2;
 const T_SAVE: usize = 3;
 const T_FRIENDS: usize = 4;
 const T_GRACE: usize = 5;
+const T_FRONT: usize = 6;
 const FRIEND_MINUTES: f64 = 2.0;
 
 struct Proc {
@@ -111,6 +112,29 @@ pub fn process_path(pid: u32) -> Option<String> {
     }
 }
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(class: i32, data: *mut core::ffi::c_void, len: u32, got: *mut u32) -> i32;
+}
+/// The same without opening the process, for games whose anti-cheat does not allow that.
+fn guarded_path(pid: u32) -> Option<String> {
+    #[repr(C)]
+    struct Ask { pid: usize, len: u16, max: u16, text: *mut u16 }
+    let mut b = [0u16; 1024];
+    let mut a = Ask { pid: pid as usize, len: 0, max: 2048, text: b.as_mut_ptr() };
+    // 88: SystemProcessIdInformation
+    if unsafe { NtQuerySystemInformation(88, (&raw mut a).cast(), size_of::<Ask>() as u32, std::ptr::null_mut()) } < 0 { return None }
+    let p = String::from_utf16_lossy(&b[..(a.len as usize / 2).min(1024)]);
+    // "\\Device\\HarddiskVolume3\\Games\\..." -> "H:\\Games\\..."
+    (b'A'..=b'Z').find_map(|c| {
+        let mut d = [0u16; 512];
+        let n = unsafe { windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW(wide(&format!("{}:", c as char)).as_ptr(), d.as_mut_ptr(), 512) };
+        let dev = String::from_utf16_lossy(&d[..d.iter().position(|x| *x == 0).unwrap_or(0)]);
+        let rest = (n > 0 && !dev.is_empty()).then(|| p.strip_prefix(&dev)).flatten()?;
+        rest.starts_with('\\').then(|| format!("{}:{rest}", c as char))
+    })
+}
+
 fn pids() -> Vec<u32> {
     let mut v = vec![];
     unsafe {
@@ -155,7 +179,7 @@ fn age_ms(pid: u32) -> Option<u64> {
 impl Tracker {
     fn load_games(&mut self) {
         let mut old: Vec<i64> = self.active.iter().map(|a| self.games[a.game].id).collect();
-        let mut g: Vec<Watch> = self.db.games().unwrap_or_default().into_iter().filter(|g| g.installed)
+        let mut g: Vec<Watch> = self.db.games().unwrap_or_default().into_iter().filter(|g| g.installed && crate::library::counts(g))
             .map(|g| Watch { dir: g.key, id: g.id, name: g.name }).collect();
         // Games being played right now stay known even if a refresh just dropped them.
         for w in self.games.drain(..) {
@@ -181,7 +205,7 @@ impl Tracker {
         if pid == 0 || self.active.iter().any(|a| a.procs.iter().any(|p| p.pid == pid)) {
             return;
         }
-        let Some(path) = process_path(pid) else { return };
+        let Some(path) = process_path(pid).or_else(|| guarded_path(pid)) else { return };
         let Some(gi) = self.game_of(&path) else { return };
         let id = self.games[gi].id;
         let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
@@ -219,6 +243,7 @@ impl Tracker {
         self.active.push(a);
         unsafe {
             SetTimer(self.hwnd, T_SAVE, 300_000, None);
+            SetTimer(self.hwnd, T_FRONT, 5_000, None);
             if !crate::config::Settings::load().steam_key.is_empty() {
                 SetTimer(self.hwnd, T_FRIENDS, (FRIEND_MINUTES * 60_000.0) as u32, None);
             }
@@ -241,12 +266,14 @@ impl Tracker {
     }
 
     /// Another window came to the front: start or stop the "in front" clock of each game.
-    fn focus(&mut self, pid: u32) {
+    fn focus(&mut self, pid: u32) -> bool {
         let t = awake_ms();
+        let mut changed = false;
         for a in &mut self.active {
             let on = a.procs.iter().any(|p| p.pid == pid);
             match a.front_from {
                 None if on => {
+                    changed = true;
                     a.front_from = Some(t);
                     a.away.push((a.away_from.saturating_sub(a.t0), t.saturating_sub(a.t0)));
                 }
@@ -254,10 +281,21 @@ impl Tracker {
                     a.front_ms += t.saturating_sub(f);
                     a.front_from = None;
                     a.away_from = t;
+                    changed = true;
                 }
                 _ => {}
             }
         }
+        changed
+    }
+
+    /// Windows does not announce every change of window, and one missed change would count
+    /// hours of play as background. So while a game runs, look now and then.
+    fn look(&mut self) {
+        let pid = front_pid();
+        if pid == 0 { return }
+        self.seen(pid);
+        if self.focus(pid) { diary("a change of window was not announced, the regular look found it") }
     }
 
     /// Start-up is over once the game shows a real window (not a small splash picture).
@@ -352,7 +390,7 @@ impl Tracker {
             nudge();
         }
         if self.active.is_empty() {
-            for t in [T_WINDOW, T_ALIVE, T_SAVE, T_FRIENDS] {
+            for t in [T_WINDOW, T_ALIVE, T_SAVE, T_FRIENDS, T_FRONT] {
                 unsafe { KillTimer(self.hwnd, t) };
             }
         }
@@ -435,7 +473,10 @@ unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, w: HWND, _: i3
     unsafe { GetWindowThreadProcessId(w, &mut pid) };
     with(|t| {
         t.seen(pid);
-        t.focus(pid);
+        // The news can be old by the time it gets here: what counts is who is in front now.
+        let front = front_pid();
+        if front != 0 && front != pid { t.seen(front) }
+        t.focus(if front == 0 { pid } else { front });
     });
 }
 
@@ -504,6 +545,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                     T_WINDOW => t.check_window(),
                     T_ALIVE => t.drop_dead(),
                     T_SAVE => t.save(),
+                    T_FRONT => t.look(),
                     T_FRIENDS => t.ask_steam(),
                     T_GRACE => {
                         let g: Vec<usize> = t.active.iter().filter(|a| a.ended_at.is_some()).map(|a| a.game).collect();
@@ -688,6 +730,26 @@ pub fn set_autostart(on: bool, window: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finds_programs_without_opening_them() {
+        let me = std::process::id();
+        assert_eq!(norm_path(&guarded_path(me).unwrap()), norm_path(&process_path(me).unwrap()));
+        assert_eq!(guarded_path(u32::MAX - 3), None);
+    }
+    #[test]
+    fn notices_a_change_nobody_announced() {
+        let front = front_pid();
+        if front == 0 { return } // nobody signed in at the screen
+        let (tx, rx) = channel();
+        let t0 = awake_ms();
+        let game = |pid, front_from| Active { game: 0, session: 1, t0, procs: vec![Proc { pid, handle: std::ptr::null_mut() }], launch_from: None, launch_ms: None, ended_at: None, front_ms: 0, front_from, away_from: t0, away: vec![] };
+        let db = Db::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let mut t = Tracker { db, hwnd: std::ptr::null_mut(), games: vec![], active: vec![game(front, None), game(u32::MAX - 3, Some(t0))], pending: None, began: t0, tx, rx };
+        t.look();
+        if front_pid() != front { return } // somebody switched windows meanwhile
+        assert!(t.active[0].front_from.is_some(), "back in front");
+        assert!(t.active[1].front_from.is_none(), "no longer in front");
+    }
     #[test]
     fn background_time_is_kept_apart() {
         let nap = || std::thread::sleep(std::time::Duration::from_millis(600));

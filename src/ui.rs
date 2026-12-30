@@ -1801,15 +1801,16 @@ impl App {
             self.back_here(ui);
             ui.label(bold("Dashboard", 24.0));
             ui.add_space(12.0);
-            for (d, n) in [(7, "7 days"), (30, "30 days"), (365, "Year"), (0, "All time")] {
+            for (d, n) in [(1, "Today"), (7, "7 days"), (30, "30 days"), (365, "Year"), (0, "All time")] {
                 ui.selectable_value(&mut days, d, n);
             }
         });
         self.days = days;
         if self.dash.as_ref().is_none_or(|d| d.days != days) {
-            let since = if days == 0 { 0 } else { now() - days * 86400 };
+            // Today starts at midnight, not 24 hours ago.
+            let since = match days { 0 => 0, 1 => (now() + utc_offset()).div_euclid(86400) * 86400 - utc_offset(), d => now() - d * 86400 };
             self.dash = Some(Dash {
-                days, totals: self.db.totals(since).unwrap_or_default(), per_day: self.db.per_day(if days == 7 { 7 } else { 30 }).unwrap_or_default(),
+                days, totals: self.db.totals(since).unwrap_or_default(), per_day: self.db.per_day(if matches!(days, 1 | 7) { 7 } else { 30 }).unwrap_or_default(),
                 year: self.db.per_day(126).unwrap_or_default(), split: self.db.front_split(since),
                 mates: self.db.mates(since).unwrap_or_default(), first: self.db.first_session(),
             });
