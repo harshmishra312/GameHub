@@ -22,6 +22,120 @@ pub fn clock(ctx: &Context, on: bool) -> f32 {
     t as f32
 }
 
+/// How long a page's things take to settle after it opens.
+pub const ENTER: f32 = 1.1;
+/// Goes from 0 to 1, a little too far, and settles. Before its start it is 0.
+pub fn spring(t: f32) -> f32 {
+    if t <= 0.0 { return 0.0 }
+    // Stiffness 200, damping 18, mass 1.
+    let (d, w) = (9.0f32, (200.0f32 - 81.0).sqrt());
+    1.0 - (-d * t).exp() * ((w * t).cos() + d / w * (w * t).sin())
+}
+/// Fast at first, slow at the end.
+pub fn ease(x: f32) -> f32 {
+    1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3)
+}
+/// A number on its way up to `v`.
+pub fn count(v: i64, since: f32) -> i64 {
+    if since >= 0.8 { v } else { (v as f64 * ease(since / 0.8) as f64) as i64 }
+}
+/// The same number every time for the same input, from 0 to 1.
+fn dice(a: i64, b: i64) -> f32 {
+    let mut h = (a.wrapping_mul(374_761_393) ^ b.wrapping_mul(668_265_263)) as u32;
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    ((h ^ (h >> 16)) & 0xffff) as f32 / 65536.0
+}
+
+/// 27 December to 7 January: the year that is coming or has just begun.
+pub fn new_year(day: i64) -> Option<i64> {
+    match crate::util::civil(day) {
+        (y, 12, 27..) => Some(y + 1),
+        (y, 1, ..=7) => Some(y),
+        _ => None,
+    }
+}
+/// `local` is the clock on the wall in seconds.
+pub fn new_year_line(local: i64, year: i64) -> String {
+    let day = local.div_euclid(86400);
+    let (y, _, d) = crate::util::civil(day);
+    if y == year { return format!("Happy {year}") }
+    let left = 86400 - local.rem_euclid(86400);
+    match 31 - d {
+        0 if left < 3600 => format!("{year} in {}m", (left + 59) / 60),
+        0 => format!("{year} in {}h {:02}m", left / 3600, left % 3600 / 60),
+        n => format!("{year} in {} days", n + 1),
+    }
+}
+const GOLD: Color32 = Color32::from_rgb(255, 206, 112);
+/// A soft dot.
+fn dot(m: &mut Mesh, c: Pos2, r: f32, col: Color32) {
+    let n = m.vertices.len() as u32;
+    m.colored_vertex(c, col);
+    for i in 0..6u32 {
+        m.colored_vertex(c + Vec2::angled(i as f32 * 1.0472) * r, Color32::TRANSPARENT);
+        m.add_triangle(n, n + 1 + i, n + 1 + (i + 1) % 6);
+    }
+}
+/// A line that fades out towards its tail.
+fn trail(m: &mut Mesh, tail: Pos2, head: Pos2, w: f32, col: Color32) {
+    let n = m.vertices.len() as u32;
+    let side = (head - tail).normalized().rot90() * w * 0.5;
+    m.colored_vertex(tail, Color32::TRANSPARENT);
+    m.colored_vertex(head + side, col);
+    m.colored_vertex(head - side, col);
+    m.add_triangle(n, n + 1, n + 2);
+}
+/// Fireworks far away and a string of lights along the top. All of it is one mesh, on the same slow clock as the lamps.
+pub fn party(p: &Painter, r: Rect, t: f32, first_day: bool) {
+    let cols = [GOLD, PINK, CYAN, VIOLET];
+    let mut m = Mesh::default();
+    glow(p, pos2(r.center().x, r.top() - 40.0), 380.0, GOLD.gamma_multiply(0.10));
+    for i in 0..if first_day { 6 } else { 4 } {
+        // Each rocket has its own rhythm, and a new place every time.
+        let x = t / (5.5 + 0.7 * i as f32) + 0.27 * i as f32 + 0.45;
+        let (n, u) = (x.floor() as i64 * 16 + i, x.fract());
+        let c = if i == 0 && r.height() > 640.0 {
+            pos2(r.left() + 50.0 + 100.0 * dice(n, 1), r.top() + 440.0 + (r.height() - 650.0) * dice(n, 2))
+        } else {
+            pos2(r.left() + 230.0 + (r.width() - 270.0) * dice(n, 1), r.top() + 50.0 + r.height() * 0.42 * dice(n, 2))
+        };
+        let col = cols[(dice(n, 3) * 4.0) as usize % 4];
+        if u < 0.2 {
+            let k = ease(u / 0.2);
+            let y = c.y + 190.0 * (1.0 - k);
+            trail(&mut m, pos2(c.x, y + 34.0 * (1.0 - k) + 6.0), pos2(c.x, y), 2.4, GOLD.gamma_multiply(0.6));
+            continue;
+        }
+        let v = (u - 0.2) / 0.8;
+        let (far, fade) = (ease(v), (1.0 - v).powf(1.4));
+        let size = if i == 0 { 62.0 } else { 78.0 + 50.0 * dice(n, 4) };
+        glow(p, c, size * 1.1, col.gamma_multiply(0.20 * fade));
+        for s in 0..26 {
+            let a = (s as f32 + 0.5 * dice(n, 9)) / 26.0 * std::f32::consts::TAU;
+            let k = size * (0.72 + 0.28 * dice(n, 20 + s));
+            let at = |f: f32| c + vec2(a.cos(), a.sin()) * k * f + vec2(0.0, 26.0 * v * v);
+            let ink = if s % 3 == 0 { GOLD } else { col };
+            trail(&mut m, at((far - 0.26).max(0.0)), at(far), 2.0, ink.gamma_multiply(0.6 * fade));
+            dot(&mut m, at(far), 3.2, ink.gamma_multiply(fade));
+        }
+    }
+    let n = (r.width() / 150.0).round().max(2.0) as i64;
+    let w = r.width() / n as f32;
+    for i in 0..n {
+        let at = |k: f32| pos2(r.left() + w * (i as f32 + k), r.top() - 1.0 + 9.0 * 4.0 * k * (1.0 - k));
+        p.add(Shape::line((0..=6).map(|k| at(k as f32 / 6.0)).collect(), Stroke::new(1.0, Color32::from_rgb(70, 66, 100))));
+        for k in 0..5 {
+            let b = i * 5 + k;
+            let c = at((k as f32 + 0.5) / 5.0) + vec2(0.0, 2.5);
+            let on = 0.55 + 0.45 * (t * (0.9 + 0.5 * dice(b, 5)) + 6.3 * dice(b, 6)).sin();
+            let col = cols[(b % 4) as usize];
+            dot(&mut m, c, 9.0, col.gamma_multiply(0.35 * on));
+            dot(&mut m, c, 4.2, col.lerp_to_gamma(Color32::WHITE, 0.35 * on).gamma_multiply(0.5 + 0.5 * on));
+        }
+    }
+    p.add(m);
+}
+
 /// The lamps behind every page.
 pub fn lamps(p: &Painter, r: Rect, t: f32, neon: bool) {
     let a = |s: f32, o: f32| (t * s + o).sin();
@@ -198,37 +312,291 @@ pub fn rank(level: i64) -> &'static str {
     }
 }
 
-/// The player card: level, progress to the next one and a day streak.
-pub fn player_card(ui: &mut Ui, secs: i64, streak: i64, t: f32) {
-    let (lv, frac, left) = level(secs);
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 128.0), Sense::hover());
-    let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-    p.rect_filled(r, 18.0, PANEL.gamma_multiply(0.92));
-    glow(&p, pos2(r.left() + 78.0, r.center().y), 98.0, VIOLET.gamma_multiply(0.42));
-    glow(&p, pos2(r.right() - 130.0, r.center().y - 10.0), 130.0, PINK.gamma_multiply(0.16));
-    p.rect_stroke(r, 18.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
-    let c = pos2(r.left() + 76.0, r.center().y);
-    let hex = |k: f32| (0..6).map(|i| { let a = (i as f32 * 60.0 - 90.0).to_radians(); c + vec2(a.cos(), a.sin()) * k }).collect::<Vec<_>>();
-    p.add(Shape::convex_polygon(hex(45.0), BG, Stroke::new(2.0, VIOLET)));
-    let ring = hex(51.0);
+/// The colours of a rank and how many feathers its badge wears on each side.
+fn crest(level: i64) -> (Color32, Color32, usize) {
+    match level {
+        ..=2 => (Color32::from_rgb(122, 136, 200), CYAN, 0),
+        3..=5 => (Color32::from_rgb(72, 206, 190), CYAN, 1),
+        6..=9 => (Color32::from_rgb(98, 150, 255), CYAN, 1),
+        10..=14 => (VIOLET, CYAN, 2),
+        15..=20 => (PINK, VIOLET, 2),
+        21..=30 => (Color32::from_rgb(255, 142, 84), GOLD, 3),
+        _ => (GOLD, Color32::from_rgb(255, 240, 205), 3),
+    }
+}
+fn hexagon(c: Pos2, r: f32) -> Vec<Pos2> {
+    (0..6).map(|i| { let a = (i as f32 * 60.0 - 90.0).to_radians(); c + vec2(a.cos(), a.sin()) * r }).collect()
+}
+/// Text around a point at any size, without preparing its letters again for every size.
+fn word(p: &Painter, c: Pos2, t: &str, f: FontId, col: Color32, scale: f32) {
+    let g = p.layout_no_wrap(t.into(), f, col);
+    let mut s = Shape::from(epaint::TextShape::new((g.size() * -0.5).to_pos2(), g, col));
+    s.transform(emath::TSTransform::new(c.to_vec2(), scale));
+    p.add(s);
+}
+/// The badge without its number. `size` 1 is how it sits on the card, `spin` turns the light round its edge.
+fn badge(p: &Painter, c: Pos2, size: f32, level: i64, spin: f32) {
+    let (edge, spark, feathers) = crest(level);
+    for side in [-1.0, 1.0] {
+        for i in 0..feathers {
+            let f = i as f32;
+            let at = |x: f32, y: f32| c + vec2(side * x, y) * size;
+            let (y, long) = (20.0 - 15.0 * f, 13.0 + 4.0 * f);
+            let ink = edge.lerp_to_gamma(spark, 0.25 * f).gamma_multiply(0.9);
+            p.add(Shape::convex_polygon(vec![at(50.0, y - 5.0), at(51.0 + long, y - 14.0 - 2.0 * f), at(50.0, y + 6.0)], ink, Stroke::NONE));
+        }
+    }
+    // Dark in the middle, lit towards the rim.
+    let rim = hexagon(c, 45.0 * size);
+    let mut m = Mesh::default();
+    m.colored_vertex(c, BG);
+    for (i, q) in rim.iter().enumerate() { m.colored_vertex(*q, BG.lerp_to_gamma(edge, if matches!(i, 0 | 1 | 5) { 0.42 } else { 0.2 })); }
+    for i in 0..6u32 { m.add_triangle(0, 1 + i, 1 + (i + 1) % 6); }
+    p.add(m);
+    p.add(Shape::closed_line(rim, Stroke::new(2.0 * size.sqrt(), edge)));
+    p.add(Shape::closed_line(hexagon(c, 39.0 * size), Stroke::new(1.0, edge.gamma_multiply(0.28))));
+    let ring = hexagon(c, 51.0 * size);
     for i in 0..6 {
         // One bright side travels round the badge.
-        let k = 0.5 + 0.5 * (t * 0.9 - i as f32 * 1.047).cos();
-        p.line_segment([ring[i], ring[(i + 1) % 6]], Stroke::new(1.5, CYAN.gamma_multiply(0.15 + 0.75 * k * k)));
+        let k = 0.5 + 0.5 * (spin - i as f32 * 1.047).cos();
+        p.line_segment([ring[i], ring[(i + 1) % 6]], Stroke::new(1.5 * size.sqrt(), spark.gamma_multiply(0.15 + 0.75 * k * k)));
     }
-    p.text(c - vec2(0.0, 23.0), Align2::CENTER_CENTER, "LEVEL", FontId::new(11.0, FontFamily::Name("bold".into())), DIM);
-    p.text(c + vec2(0.0, 6.0), Align2::CENTER_CENTER, lv.to_string(), FontId::new(33.0, FontFamily::Name("head".into())), TEXT);
-    let x = r.left() + 158.0;
-    p.text(pos2(x, r.top() + 22.0), Align2::LEFT_TOP, rank(lv), FontId::new(25.0, FontFamily::Name("head".into())), TEXT);
-    let sub = format!("{} played in total{}", crate::util::fmt_dur(secs), if streak > 1 { format!("  ·  {streak} days in a row") } else { String::new() });
+}
+
+// A level-up, in seconds: the badge flies to the middle and charges up, breaks open, shows the new level,
+// flies back, lands, and the bar on the card fills again.
+const RISE: f32 = 0.5;
+const BREAK: f32 = 1.25;
+pub const BACK: f32 = 4.2;
+const LAND: f32 = 4.7;
+pub const LEVEL_UP: f32 = 5.8;
+fn smooth(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// The celebration over the whole window. `home` is where the badge sits on its card, `u` the seconds since it began.
+/// True when a click or Escape wants to skip it.
+pub fn level_up(ctx: &Context, home: Pos2, u: f32, old: i64, lv: i64, left: i64) -> bool {
+    if u >= LAND { return false }
+    let full = ctx.content_rect();
+    // Nothing under it can be clicked meanwhile.
+    let skip = Area::new(Id::unique("level-up")).order(Order::Foreground).fixed_pos(full.min).constrain(false).show(ctx, |ui| {
+        let (_, resp) = ui.allocate_exact_size(full.size(), Sense::click());
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Level {lv}")));
+        resp.clicked()
+    }).inner || ctx.input(|i| i.key_pressed(Key::Escape));
+    celebrate(&ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("level-up-art"))), full, home, u, old, lv, left);
+    skip && u < BACK
+}
+fn celebrate(p: &Painter, full: Rect, home: Pos2, u: f32, old: i64, lv: i64, left: i64) {
+    let tau = std::f32::consts::TAU;
+    let mid = pos2(full.center().x, full.center().y - 62.0);
+    let away = smooth((u - BACK) / (LAND - BACK));
+    let k = smooth(u / RISE) * (1.0 - away);
+    let o = u - BREAK;
+    let (edge, spark, _) = crest(lv);
+    let stay = 1.0 - away;
+    let spread = (full.width().min(full.height() * 1.5) / 1100.0).clamp(0.7, 1.5);
+    p.rect_filled(full, 0.0, Color32::from_rgb(5, 6, 16).gamma_multiply(0.94 * k));
+    let mut c = home.lerp(mid, k) - vec2(0.0, 46.0 * (k * std::f32::consts::PI).sin());
+    let mut size = 1.0 + 1.45 * k;
+    let mut m = Mesh::default();
+    if o < 0.0 {
+        // Light is drawn in from all sides, faster and faster.
+        let x = ((u - 0.25) / (BREAK - 0.25)).clamp(0.0, 1.0);
+        glow(p, c, 130.0 + 190.0 * x, crest(old).0.gamma_multiply(0.15 + 0.55 * x));
+        for i in 0..54 {
+            let f = (dice(i, 70) + u * (0.9 + 0.7 * dice(i, 71)) * (0.6 + x)).fract();
+            let v = Vec2::angled((i as f32 + dice(i, 72)) / 54.0 * tau + 0.5 * f);
+            let far = 95.0 + 430.0 * spread * (1.0 - f).powf(1.4);
+            trail(&mut m, c + v * (far + 20.0 + 70.0 * f), c + v * far, 2.6, [CYAN, spark, edge][i as usize % 3].gamma_multiply(0.85 * x.sqrt() * f));
+        }
+        p.add(m);
+        c += vec2((u * 83.0).sin(), (u * 71.0).cos()) * 5.5 * x * x;
+        size *= 1.0 + 0.10 * x * x;
+        badge(p, c, size, old, u * 2.0 + 9.0 * x * x);
+        word(p, c - vec2(0.0, 23.0) * size, "LEVEL", FontId::new(26.0, FontFamily::Name("bold".into())), DIM, size * 11.0 / 26.0);
+        word(p, c + vec2(0.0, 6.0) * size, &old.to_string(), FontId::new(80.0, FontFamily::Name("head".into())), TEXT, size * 33.0 / 80.0);
+        // Cracks open, and light falls out of them.
+        let w = ease((u - 0.72) / (BREAK - 0.72));
+        if w > 0.0 {
+            let mut m = Mesh::default();
+            for i in 0..9 {
+                let a = (i as f32 + 0.6 * dice(i, 50)) / 9.0 * tau;
+                let at = |f: f32, s: f32| c + Vec2::angled(a + s) * 47.0 * size * w * f;
+                let n = m.vertices.len() as u32;
+                m.colored_vertex(c + Vec2::angled(a) * 40.0 * size, Color32::WHITE.gamma_multiply(0.34 * w));
+                for s in [-0.05, 0.05] { m.colored_vertex(c + Vec2::angled(a + s) * (60.0 + 230.0 * w) * size.sqrt(), Color32::TRANSPARENT); }
+                m.add_triangle(n, n + 1, n + 2);
+                p.add(Shape::line(vec![at(0.2, 0.0), at(0.5, 0.24), at(0.75, -0.1), at(1.0, 0.05)], Stroke::new(2.6, Color32::WHITE.gamma_multiply(0.9 * w))));
+            }
+            p.add(m);
+        }
+        return;
+    }
+    // Rays in two layers that turn against each other.
+    let long = ease(o / 0.7) * stay;
+    for (n, turn, wide, ink) in [(14, 0.22, 0.10, GOLD), (9, -0.15, 0.15, edge)] {
+        for i in 0..n {
+            let a = i as f32 / n as f32 * tau + o * turn;
+            let far = 560.0 * spread * long * (0.7 + 0.3 * dice(i, 40 + n));
+            let j = m.vertices.len() as u32;
+            m.colored_vertex(c, ink.gamma_multiply(0.34 * stay * (0.55 + 0.45 * (1.0 - o / 2.0).max(0.0))));
+            for s in [-wide, wide] { m.colored_vertex(c + Vec2::angled(a + s) * far, Color32::TRANSPARENT); }
+            m.add_triangle(j, j + 1, j + 2);
+        }
+    }
+    p.add(std::mem::take(&mut m));
+    glow(p, c, 110.0 + 190.0 * stay, edge.gamma_multiply(0.55 * stay + 0.2));
+    glow(p, c, 420.0 * spread, Color32::WHITE.gamma_multiply(0.8 * (1.0 - o / 0.5).max(0.0).powi(2)));
+    for (d, ink, thick) in [(0.0, Color32::WHITE, 6.0), (0.10, spark, 4.0), (0.26, edge, 3.0)] {
+        let w = ease((o - d) / 1.1);
+        if o > d && w < 1.0 { p.circle_stroke(mid, 100.0 + 620.0 * spread * w, Stroke::new(thick * (1.0 - w) + 0.5, ink.gamma_multiply(0.85 * (1.0 - w)))); }
+    }
+    // Paper in the rank's colours: up with the bang, then it flutters down.
+    let cols = [GOLD, PINK, CYAN, VIOLET, edge];
+    for i in 0..84 {
+        let (a, v) = (-0.25 * tau + (dice(i, 80) - 0.5) * 3.6, 170.0 + 430.0 * dice(i, 81));
+        let f = ease(o / 1.3);
+        let q = mid + vec2(a.cos() * v * 1.35 * f + 16.0 * (o * 2.2 + i as f32).sin(), a.sin() * v * f + (95.0 + 60.0 * dice(i, 82)) * o.powf(1.5)) * spread;
+        let turn = Vec2::angled(o * (1.0 + 2.5 * dice(i, 83)) + i as f32) * (4.0 + 3.5 * dice(i, 84));
+        let flat = turn.rot90() * 0.6 * (o * (4.0 + 5.0 * dice(i, 85)) + i as f32).cos();
+        let ink = cols[i as usize % 5].gamma_multiply((o / 0.08).min(1.0) * stay * 0.95);
+        let j = m.vertices.len() as u32;
+        for s in [turn + flat, turn - flat, -turn - flat, -turn + flat] { m.colored_vertex(q + s, ink); }
+        m.add_triangle(j, j + 1, j + 2);
+        m.add_triangle(j, j + 2, j + 3);
+    }
+    // Sparks that rise slowly in the background.
+    for i in 0..34 {
+        let f = (dice(i, 90) + o * (0.10 + 0.12 * dice(i, 91))).fract();
+        let q = pos2(mid.x + (dice(i, 92) - 0.5) * 980.0 * spread + 14.0 * (o * 1.3 + i as f32).sin(), full.bottom() - full.height() * 0.9 * f);
+        dot(&mut m, q, 3.0 + 4.0 * dice(i, 93), [GOLD, spark, edge][i as usize % 3].gamma_multiply(0.75 * (f * std::f32::consts::PI).sin() * stay * (o / 0.4).min(1.0)));
+    }
+    p.add(std::mem::take(&mut m));
+    // The new badge.
+    let pop = 0.35 + 0.65 * spring(o);
+    badge(p, c, size * pop, lv, u * 1.2);
+    let s = size * pop;
+    word(p, c - vec2(0.0, 23.0) * s, "LEVEL", FontId::new(26.0, FontFamily::Name("bold".into())), DIM, s * 11.0 / 26.0);
+    // The number rolls over like a counter.
+    let roll = smooth((o - 0.12) / 0.45);
+    let inner = p.with_clip_rect(Rect::from_center_size(c + vec2(0.0, 6.0) * s, vec2(80.0, 34.0) * s));
+    for (n, y) in [(old, -roll), (lv, 1.0 - roll)] {
+        if y.abs() < 1.0 { word(&inner, c + vec2(0.0, 6.0 + 36.0 * y) * s, &n.to_string(), FontId::new(80.0, FontFamily::Name("head".into())), TEXT, s * 33.0 / 80.0); }
+    }
+    // Two sparks circle it.
+    for i in 0..2 {
+        let a = o * 2.6 + i as f32 * std::f32::consts::PI;
+        for n in 0..9 {
+            let b = a - n as f32 * 0.09;
+            dot(&mut m, c + vec2(b.cos() * 78.0, b.sin() * 26.0 - b.cos() * 14.0) * s, (6.0 - 0.5 * n as f32) * s.sqrt(), spark.gamma_multiply((0.9 - 0.1 * n as f32) * stay * (o / 0.5).min(1.0)));
+        }
+    }
+    for i in 0..46 {
+        // Pieces of the old badge.
+        let life = 1.0 - o / 1.5;
+        if life <= 0.0 { break }
+        let v = Vec2::angled((i as f32 + dice(i, 60)) / 46.0 * tau);
+        let q = mid + v * (90.0 + (170.0 + 430.0 * dice(i, 61)) * spread * ease(o / 1.2)) + vec2(0.0, 190.0 * o * o);
+        let (turn, big) = (o * (5.0 + 8.0 * dice(i, 62)) + i as f32, 5.0 + 11.0 * dice(i, 63));
+        let j = m.vertices.len() as u32;
+        let ink = [crest(old).0, crest(old).1, Color32::WHITE][i as usize % 3].gamma_multiply(life.powf(0.7));
+        for (k, w) in [(0.0, 1.0), (2.0, 0.7), (4.1, 0.85)] { m.colored_vertex(q + Vec2::angled(turn + k) * big * w, ink); }
+        m.add_triangle(j, j + 1, j + 2);
+    }
+    p.add(m);
+    // The words come up letter by letter.
+    let gone = 1.0 - smooth((u - BACK + 0.15) / 0.3);
+    let y = mid.y + 176.0;
+    let f = FontId::new(50.0, FontFamily::Name("head".into()));
+    let wide: Vec<f32> = "LEVEL UP".chars().map(|c| p.layout_no_wrap(c.into(), f.clone(), GOLD).size().x + 7.0).collect();
+    let mut x = mid.x - wide.iter().sum::<f32>() / 2.0;
+    for (i, (l, w)) in "LEVEL UP".chars().zip(&wide).enumerate() {
+        let k = spring(o - 0.18 - 0.045 * i as f32);
+        let light = (1.0 - ((o - 1.3) * 9.0 - i as f32).abs() / 2.0).max(0.0);
+        if k > 0.0 { word(p, pos2(x + w / 2.0, y + 42.0 * (1.0 - k)), &l.to_string(), f.clone(), GOLD.lerp_to_gamma(Color32::WHITE, light).gamma_multiply(k.min(1.0) * gone), 1.0); }
+        x += w;
+    }
+    let up = |d: f32| ease((o - d) / 0.5);
+    let promoted = rank(old) != rank(lv);
+    let a = up(0.65);
+    let title = if promoted { format!("New rank: {}", rank(lv)) } else { rank(lv).into() };
+    word(p, pos2(mid.x, y + 52.0 + 16.0 * (1.0 - a)), &title, FontId::new(25.0, FontFamily::Name("head".into())), if promoted { edge.lerp_to_gamma(Color32::WHITE, 0.25) } else { TEXT }.gamma_multiply(a * gone), 1.0);
+    let a = up(0.85);
+    word(p, pos2(mid.x, y + 84.0 + 16.0 * (1.0 - a)), &format!("{} to level {}", crate::util::fmt_dur(left), lv + 1), FontId::proportional(15.0), DIM.gamma_multiply(a * gone), 1.0);
+}
+
+/// The player card: level, progress to the next one and a day streak. `since` is how long the page is open;
+/// `up` is how long ago a new level began and the level before it. Says whether the badge was clicked, and where it is.
+pub fn player_card(ui: &mut Ui, secs: i64, streak: i64, t: f32, since: f32, up: Option<(f32, i64)>) -> (bool, Pos2) {
+    let (lv, frac, left) = level(secs);
+    let (edge, spark, _) = crest(lv);
+    // Seconds since the badge landed back on the card; below 0 it is still away.
+    let down = up.map(|u| u.0 - LAND);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 128.0), Sense::hover());
+    let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    let c = pos2(r.left() + 80.0, r.center().y);
+    let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(104.0)), ui.scope_id().with("badge"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Level {lv}")));
+    let hot = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
+    p.rect_filled(r, 18.0, PANEL.gamma_multiply(0.92));
+    glow(&p, c, 98.0 + 14.0 * hot, edge.gamma_multiply(0.42 + 0.2 * hot));
+    glow(&p, pos2(r.right() - 130.0, r.center().y - 10.0), 130.0, PINK.gamma_multiply(0.16));
+    p.rect_stroke(r, 18.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    let mut ink = TEXT;
+    match down {
+        // Its empty place.
+        Some(d) if d < 0.0 => { p.add(Shape::closed_line(hexagon(c, 45.0), Stroke::new(1.5, edge.gamma_multiply(0.3)))); }
+        _ => {
+            let mut size = 1.0 + 0.05 * hot;
+            if let Some(d) = down {
+                size *= 1.0 + 0.16 * (1.0 - spring(d));
+                let w = ease(d / 0.9);
+                glow(&p, c, 170.0, spark.gamma_multiply(0.7 * (1.0 - w)));
+                p.circle_stroke(c, 50.0 + 420.0 * w, Stroke::new(3.0 * (1.0 - w) + 0.5, spark.gamma_multiply(0.8 * (1.0 - w))));
+                ink = GOLD.lerp_to_gamma(TEXT, smooth(d / 1.0));
+            }
+            badge(&p, c, size, lv, t * 0.9);
+            // Small sparks go round with the light.
+            let mut m = Mesh::default();
+            for i in 0..3 { dot(&mut m, c + Vec2::angled(t * 0.55 + i as f32 * 2.094) * vec2(66.0, 56.0), 2.6 + 1.2 * (t * 1.7 + i as f32 * 2.0).sin(), spark.gamma_multiply(0.8)); }
+            p.add(m);
+            p.text(c - vec2(0.0, 23.0), Align2::CENTER_CENTER, "LEVEL", FontId::new(11.0, FontFamily::Name("bold".into())), DIM);
+            p.text(c + vec2(0.0, 6.0), Align2::CENTER_CENTER, lv.to_string(), FontId::new(33.0, FontFamily::Name("head".into())), TEXT);
+        }
+    }
+    let x = r.left() + 168.0;
+    p.text(pos2(x, r.top() + 22.0), Align2::LEFT_TOP, rank(lv), FontId::new(25.0, FontFamily::Name("head".into())), ink);
+    let sub = format!("{} played in total{}", crate::util::fmt_dur(count(secs, since)), if streak > 1 { format!("  ·  {streak} days in a row") } else { String::new() });
     p.text(pos2(x, r.top() + 56.0), Align2::LEFT_TOP, sub, FontId::proportional(14.0), WARM);
     let bar = Rect::from_min_max(pos2(x, r.bottom() - 36.0), pos2(r.right() - 190.0, r.bottom() - 26.0));
     p.rect_filled(bar, 5.0, BG);
     let mut f = bar;
-    f.set_width((bar.width() * frac).max(6.0));
+    // After a level-up the bar fills again from the start.
+    f.set_width((bar.width() * frac * ease(down.unwrap_or(since) / 0.9)).max(6.0));
     blend(&p, f, CYAN, PINK, false);
     glow(&p, f.right_center(), 26.0, PINK.gamma_multiply(0.7));
     p.text(pos2(bar.right() + 16.0, bar.center().y), Align2::LEFT_CENTER, format!("{} to level {}", crate::util::fmt_dur(left), lv + 1), FontId::proportional(13.0), DIM);
+    (resp.clicked(), c)
+}
+
+/// A band of light that crosses once while `k` goes from 0 to 1.
+pub fn shine(p: &Painter, r: Rect, k: f32, a: f32) {
+    if k <= 0.0 || k >= 1.0 { return }
+    let (w, lean) = (0.16 * r.width() + 22.0, r.height() * 0.35);
+    let x = r.left() - w - lean + (r.width() + 2.0 * (w + lean)) * smooth(k);
+    let mut m = Mesh::default();
+    for (dx, c) in [(-w, Color32::TRANSPARENT), (0.0, Color32::WHITE.gamma_multiply(a)), (w, Color32::TRANSPARENT)] {
+        m.colored_vertex(pos2(x + dx + lean, r.top()), c);
+        m.colored_vertex(pos2(x + dx - lean, r.bottom()), c);
+    }
+    for i in [0u32, 2] {
+        m.add_triangle(i, i + 1, i + 2);
+        m.add_triangle(i + 1, i + 2, i + 3);
+    }
+    p.add(m);
 }
 
 /// One square per day, brighter for longer play. Weeks run left to right. Returns the clicked day.
@@ -366,6 +734,49 @@ mod tests {
         for _ in 0..5 { frame(vec![]); }
         let (b, on) = frame(vec![]);
         assert!(!on && frame(vec![]).0 == b);
+    }
+    #[test]
+    fn springs_settle() {
+        assert_eq!(spring(-1.0), 0.0);
+        let top = (0..200).map(|i| spring(i as f32 / 100.0)).fold(0.0, f32::max);
+        assert!(top > 1.02 && top < 1.12, "{top}");
+        assert!((spring(ENTER - 0.3) - 1.0).abs() < 0.01);
+        assert_eq!((count(1000, 0.0), count(1000, 0.8), count(1000, 9.0)), (0, 1000, 1000));
+    }
+    #[test]
+    fn new_year_comes_and_goes_every_year() {
+        let first = crate::util::civil(20_818);
+        assert_eq!(first, (2026, 12, 31));
+        for (from, year) in [(20_818, 2027), (20_818 + 365, 2028), (20_818 + 365 + 366, 2029)] {
+            // 20_818 + n is 31 December: four days before it begins, seven after it ends.
+            for (d, on) in [(-5, false), (-4, true), (0, true), (1, true), (7, true), (8, false), (180, false)] {
+                assert_eq!(new_year(from + d), on.then_some(year), "{year} {d}");
+            }
+        }
+        let at = |d: i64, h: i64, m: i64| new_year_line((20_818 + d) * 86400 + h * 3600 + m * 60, 2027);
+        assert_eq!((at(-4, 9, 0), at(-1, 23, 0)), ("2027 in 5 days".into(), "2027 in 2 days".into()));
+        assert_eq!((at(0, 17, 50), at(0, 23, 59)), ("2027 in 6h 10m".into(), "2027 in 1m".into()));
+        assert_eq!(at(1, 0, 0), "Happy 2027");
+    }
+    /// Every moment of it can be drawn, for every rank, and the badge ends where it began.
+    #[test]
+    fn a_level_up_draws_from_start_to_end() {
+        let ctx = Context::default();
+        let mut f = FontDefinitions::default();
+        let base = f.families[&FontFamily::Proportional].clone();
+        for n in ["bold", "head"] { f.families.insert(FontFamily::Name(n.into()), base.clone()); }
+        ctx.set_fonts(f);
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1180.0, 760.0));
+        for lv in [2, 6, 10, 15, 21, 31, 120] {
+            for i in 0..=48 {
+                let u = i as f32 * 0.1;
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| { level_up(ui.ctx(), pos2(300.0, 120.0), u, lv - 1, lv, 5000); });
+                out.textures_delta.clear();
+                let drawn: usize = out.shapes.iter().map(|s| if let Shape::Mesh(m) = &s.shape { m.vertices.iter().for_each(|v| assert!(v.pos.x.is_finite() && v.pos.y.is_finite())); m.vertices.len() } else { 1 }).sum();
+                assert!(if u < LAND { drawn > 50 && drawn < 5000 } else { drawn < 5 }, "{lv} {u} {drawn}");
+            }
+        }
+        assert!(RISE < BREAK && BREAK < BACK && BACK < LAND && LAND < LEVEL_UP);
     }
     #[test]
     fn levels() {

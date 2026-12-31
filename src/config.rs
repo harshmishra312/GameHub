@@ -44,6 +44,8 @@ pub struct Place {
     pub dash_days: Option<i64>,
     pub dash_weeks: bool,
     pub cal_week: bool,
+    /// The highest level the badge has shown, so each new one is celebrated once.
+    pub level: Option<i64>,
 }
 impl Place {
     fn file() -> PathBuf {

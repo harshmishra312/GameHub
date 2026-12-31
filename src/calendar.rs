@@ -189,10 +189,13 @@ impl App {
             let (top, lh) = (plot.top() + h * (p.day - first) as f32 + 3.0, (h - 6.0) / p.lanes as f32);
             let mut b = Rect::from_min_max(pos2(at(p.from), top + lh * p.lane as f32), pos2(at(p.to), top + lh * (p.lane + 1) as f32));
             b.max.x = b.max.x.max(b.min.x + 4.0);
+            // Each day fills in from left to right.
+            let grow = fx::ease((self.since - 0.05 * (p.day - first) as f32) / 0.6);
+            b.max.x = b.min.x + b.width() * grow;
             let hot = mouse.is_some_and(|m| b.expand(1.0).contains(m));
             ui.painter().rect_filled(b, 4.0, col.gamma_multiply(if hot { 1.0 } else { 0.75 }));
             for (x, y) in behind(s, &p, off) {
-                ui.painter().with_clip_rect(b.intersect(ui.clip_rect())).rect_filled(Rect::from_x_y_ranges(at(x)..=at(y).max(at(x) + 1.0), b.y_range()), 0.0, GRAY);
+                ui.painter().with_clip_rect(b.intersect(ui.clip_rect())).rect_filled(Rect::from_x_y_ranges(at(x)..=at(y).max(at(x) + 1.0), b.y_range()), 0.0, GRAY.gamma_multiply(grow));
             }
             if let Some(g) = g.filter(|_| b.width() > 24.0 && p.lanes == 1) { self.paint_icon(ui, Rect::from_center_size(pos2(b.left() + 11.0, b.center().y), Vec2::splat(15.0)), &g) }
             if hot { tip = Some(format!("{name}\n{}\n{}", when(s, off), spent(s.secs, s.behind()))) }
@@ -316,8 +319,9 @@ impl App {
                 let (g, name, col) = self.face(s);
                 let lw = (cw - 8.0) / p.lanes as f32;
                 let x = body.left() + cw * (p.day - first) as f32 + 4.0 + lw * p.lane as f32;
-                let b = Rect::from_min_max(pos2(x, y(p.from) + 1.0), pos2(x + lw - 2.0, y(p.to).max(y(p.from) + 22.0) - 1.0));
+                let mut b = Rect::from_min_max(pos2(x, y(p.from) + 1.0), pos2(x + lw - 2.0, y(p.to).max(y(p.from) + 22.0) - 1.0));
                 if !ui.is_rect_visible(b) { continue }
+                if self.since < fx::ENTER { b.max.y = b.min.y + (b.height() * fx::spring(self.since - 0.04 * (p.day - first) as f32)).max(4.0) }
                 let can = g.as_ref().is_some_and(|g| g.installed);
                 let resp = ui.interact(b, ui.scope_id().with(("slot", k)), if can { Sense::click() } else { Sense::hover() });
                 resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{name}, {}", when(s, off))));

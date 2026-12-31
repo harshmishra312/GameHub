@@ -1,4 +1,9 @@
 **New in 0.6**
+- Pages come alive when they open: icons pop in, numbers count up, and bars and calendar blocks grow into place. It takes a second and then everything is still. "Moving lights and animations" in Settings turns it off.
+- A new level is a real event: the badge flies to the middle of the window, charges up, breaks open and comes back with the new level. Click the badge to see it again; a click or Escape skips it.
+- The badge has its own colours and wings for each rank.
+- Library: games glide to their new places when you sort, filter or search, and a game leans towards the mouse with a flash of light.
+- From 27 December to 7 January GameHub dresses up for New Year, every year.
 - Background time was far too long for some games, such as GTA V, when Windows didn't announce that the game was back in front. GameHub now checks that itself while a game runs. Sessions from before stay as they were recorded.
 - Launchers and tools that GameHub hides by itself, such as the Rockstar Games Launcher, no longer count as a game being played.
 - The dashboard has "Today".
