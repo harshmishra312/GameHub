@@ -1,3 +1,18 @@
+**New in 0.8**
+- Your level counts every game you ever played on Steam and Epic, not only the installed ones. Games from GOG and hours the EA app has shown count too. GameHub reads them from files on your PC, without signing in anywhere. With Epic you need the new Epic launcher, opened once. The calendar stays as it is, because the stores don't say when you played.
+- New ranks with their own badges: from level 20 on every ten levels have another look, from Emerald Raider to Final Boss, in a colour that slowly changes.
+- Calendar: Export saves the days you choose as a Markdown file, with every session from when to when. Handy to give to an AI.
+- Customize: a button on every game's page to give the game your own icon and background. Drop a picture, browse for one, or search SteamGridDB right there with your own free key. Then drag and crop it with guide lines while it shows how it will look. The shape is locked to GameHub's own; a switch sets it free. One click brings the original back.
+- A game's page shows its own screenshots, clips and recordings, page by page.
+- Extract & Merge saves the password when you say so, not only after an extraction. Change it and the switch says "Password not saved" and a save button pops up.
+- Library: when you look at hidden games, a second filter narrows them down by platform.
+- A click on "Last 7 days" opens the calendar.
+- The liquid metal around buttons is calmer, and Settings, Animations and UI, Advanced has a slider for how far it reaches.
+- "Large game pictures move with the mouse" now covers the picture on a game's own page too.
+- Settings: Animation is now called "Animations and UI".
+- Settings: "I am a monkey", for choices without taste. Toggles without the green streak, and no metal outline around the Play button and the back button.
+- Updating no longer stops with "The last update is still settling in" when an older GameHub is still running, and a download that breaks off is tried again.
+
 **New in 0.7**
 - GameHub has sounds: a warm power-up when you press Play, and softer ones for menus, buttons, switches, extracting, finished jobs and a new level. Settings has a switch for them, and one volume for everything you hear from GameHub.
 - The icon by the clock no longer shows a hidden game's name while it runs.

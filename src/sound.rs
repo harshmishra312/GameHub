@@ -8,10 +8,10 @@ use std::sync::{LazyLock, Mutex};
 /// Later ones win when a frame asks for more than one.
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u8)]
-pub enum Sound { Click = 1, Off, On, Unfold, Page, Back, Open, Danger, Done, Unpack, Unpacked, Play, Error, Level }
-const ALL: [(Sound, &str); 14] = [
+pub enum Sound { Click = 1, Off, On, Unfold, Page, Back, Open, Danger, Done, Unpack, Unpacked, Play, Error, Level, Monkey }
+const ALL: [(Sound, &str); 15] = [
     (Sound::Click, "click"), (Sound::Off, "off"), (Sound::On, "on"), (Sound::Unfold, "unfold"), (Sound::Page, "page"), (Sound::Back, "back"),
-    (Sound::Open, "open"), (Sound::Danger, "danger"), (Sound::Done, "done"), (Sound::Unpack, "unpack"), (Sound::Unpacked, "unpacked"), (Sound::Play, "play"), (Sound::Error, "error"), (Sound::Level, "level"),
+    (Sound::Open, "open"), (Sound::Danger, "danger"), (Sound::Done, "done"), (Sound::Unpack, "unpack"), (Sound::Unpacked, "unpacked"), (Sound::Play, "play"), (Sound::Error, "error"), (Sound::Level, "level"), (Sound::Monkey, "monkey"),
 ];
 impl Sound {
     fn name(self) -> &'static str { ALL[self as usize - 1].1 }
@@ -50,8 +50,20 @@ fn play(s: Sound) {
     if let Some(Ok(t)) = TO.as_ref().map(|t| t.lock()) { let _ = t.send(s); }
 }
 
+/// One sound, still as the 16-bit samples of the file. In a wide one left and right take turns.
+struct Take<'a> { pcm: &'a [u8], wide: bool }
+impl Take<'_> {
+    /// Left and right at one moment, None after the end.
+    fn at(&self, i: usize) -> Option<[f32; 2]> {
+        let one = |n: usize| self.pcm.get(n * 2..n * 2 + 2).map(|x| i16::from_le_bytes([x[0], x[1]]) as f32 / 32768.0);
+        if self.wide { Some([one(i * 2)?, one(i * 2 + 1)?]) } else { one(i).map(|x| [x; 2]) }
+    }
+    fn len(&self) -> usize { self.pcm.len() / if self.wide { 4 } else { 2 } }
+}
+
 /// The sounds in one file: "GHS1", how many, then name (8 bytes), start and length for each, then 16-bit samples.
-fn unpack(b: &[u8]) -> Option<HashMap<String, Vec<f32>>> {
+/// The highest bit of the length says that the sound is wide.
+fn unpack(b: &[u8]) -> Option<HashMap<&str, Take<'_>>> {
     let num = |at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize);
     if b.get(..4)? != b"GHS1" { return None }
     let n = num(4)?;
@@ -59,21 +71,26 @@ fn unpack(b: &[u8]) -> Option<HashMap<String, Vec<f32>>> {
     let mut m = HashMap::new();
     for i in 0..n {
         let at = 8 + i * 16;
-        let name = std::str::from_utf8(b.get(at..at + 8)?).ok()?.trim_end_matches('\0').to_string();
+        let name = std::str::from_utf8(b.get(at..at + 8)?).ok()?.trim_end_matches('\0');
         let (s, l) = (num(at + 8)?, num(at + 12)?);
-        let d = pcm.get(s.checked_mul(2)?..s.checked_add(l)?.checked_mul(2)?)?;
-        m.insert(name, d.chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]]) as f32 / 32768.0).collect());
+        let (l, wide) = (l & 0x7fff_ffff, l >> 31 == 1);
+        let pcm = pcm.get(s.checked_mul(2)?..s.checked_add(l)?.checked_mul(2)?)?;
+        m.insert(name, Take { pcm, wide });
     }
     Some(m)
 }
 
-/// Adds what is playing into one block. A sum that gets too loud is bent, not cut.
-fn mix(out: &mut [i16], now: &mut Vec<(Sound, usize)>, all: &HashMap<String, Vec<f32>>, g: f32) {
+/// Adds what is playing into one block, left and right in turns. A sum that gets too loud is bent, not cut.
+fn mix(out: &mut [i16], now: &mut Vec<(Sound, usize)>, all: &HashMap<&str, Take>, g: f32) {
     let mut sum = vec![0f32; out.len()];
     now.retain_mut(|(s, at)| {
         let Some(d) = all.get(s.name()) else { return false };
-        for (o, x) in sum.iter_mut().zip(&d[*at..]) { *o += x * g }
-        *at += out.len();
+        for (i, o) in sum.chunks_exact_mut(2).enumerate() {
+            let Some(x) = d.at(*at + i) else { break };
+            o[0] += x[0] * g;
+            o[1] += x[1] * g;
+        }
+        *at += out.len() / 2;
         *at < d.len()
     });
     for (o, x) in out.iter_mut().zip(sum) {
@@ -83,6 +100,7 @@ fn mix(out: &mut [i16], now: &mut Vec<(Sound, usize)>, all: &HashMap<String, Vec
     }
 }
 
+/// Moments in a block; each has a left and a right sample.
 const BLOCK: usize = 512;
 const BLOCKS: usize = 5;
 fn mixer(r: Receiver<Sound>) {
@@ -113,7 +131,7 @@ struct Out {
     ev: windows_sys::Win32::Foundation::HANDLE,
     // Boxed: Windows keeps pointers to both until the device is closed.
     heads: Box<[windows_sys::Win32::Media::Audio::WAVEHDR; BLOCKS]>,
-    data: Box<[[i16; BLOCK]; BLOCKS]>,
+    data: Box<[[i16; BLOCK * 2]; BLOCKS]>,
     next: usize,
 }
 impl Out {
@@ -121,7 +139,7 @@ impl Out {
         use windows_sys::Win32::Media::Audio::*;
         use windows_sys::Win32::System::Threading::CreateEventW;
         unsafe {
-            let f = WAVEFORMATEX { wFormatTag: WAVE_FORMAT_PCM as u16, nChannels: 1, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 2, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
+            let f = WAVEFORMATEX { wFormatTag: WAVE_FORMAT_PCM as u16, nChannels: 2, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 4, nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0 };
             let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
             if ev.is_null() { return None }
             let mut h = std::mem::zeroed();
@@ -129,10 +147,10 @@ impl Out {
                 windows_sys::Win32::Foundation::CloseHandle(ev);
                 return None;
             }
-            let mut o = Out { h, ev, heads: Box::new(std::mem::zeroed()), data: Box::new([[0; BLOCK]; BLOCKS]), next: 0 };
+            let mut o = Out { h, ev, heads: Box::new(std::mem::zeroed()), data: Box::new([[0; BLOCK * 2]; BLOCKS]), next: 0 };
             for i in 0..BLOCKS {
                 o.heads[i].lpData = o.data[i].as_mut_ptr() as _;
-                o.heads[i].dwBufferLength = (BLOCK * 2) as u32;
+                o.heads[i].dwBufferLength = (BLOCK * 4) as u32;
                 if waveOutPrepareHeader(h, &mut o.heads[i], size_of::<WAVEHDR>() as u32) != 0 { return None }
             }
             Some(o)
@@ -179,37 +197,60 @@ mod tests {
             assert_eq!(s as usize, i + 1, "{n}");
             assert_eq!((s.name(), Sound::from(s as u8)), (n, Some(s)));
             let d = &m[n];
-            assert!((2000..=6 * RATE as usize).contains(&d.len()), "{n}: {} samples", d.len());
-            assert!(d.last().unwrap().abs() < 0.01, "{n} ends with a crack");
-            assert!(d.iter().all(|x| x.abs() <= 0.9), "{n} is too loud");
+            let most = if s == Sound::Monkey { 20 } else { 6 };
+            assert!((2000..=most * RATE as usize).contains(&d.len()), "{n}: {} samples", d.len());
+            assert_eq!(d.wide, s == Sound::Monkey, "{n}");
+            assert!(d.at(d.len()).is_none());
+            assert!(d.at(d.len() - 1).unwrap().iter().all(|x| x.abs() < 0.01), "{n} ends with a crack");
+            assert!((0..d.len()).all(|i| d.at(i).unwrap().iter().all(|x| x.abs() <= 0.9)), "{n} is too loud");
         }
-        assert_eq!((Sound::from(0), Sound::from(15)), (None, None));
+        assert_eq!((Sound::from(0), Sound::from(16)), (None, None));
     }
     #[test]
     fn a_damaged_file_is_refused() {
         let mut b = b"GHS1\x01\0\0\0click\0\0\0\0\0\0\0\x02\0\0\0".to_vec();
         b.extend([0, 64, 0, 192]);
-        assert_eq!(unpack(&b).unwrap()["click"], [0.5, -0.5]);
+        let m = unpack(&b).unwrap();
+        assert_eq!([0, 1, 2].map(|i| m["click"].at(i)), [Some([0.5; 2]), Some([-0.5; 2]), None]);
         for n in 0..b.len() { assert!(unpack(&b[..n]).is_none(), "cut after {n}") }
         assert!(unpack(b"RIFF0000").is_none());
     }
     #[test]
     fn sounds_are_added_and_end() {
-        let all = HashMap::from([("click".to_string(), vec![0.25; 4]), ("page".to_string(), vec![0.25; 2]), ("error".to_string(), vec![0.9; 8])]);
+        let raw = |v: &[i16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let (a, b, c) = (raw(&[8192; 4]), raw(&[8192; 2]), raw(&[29491; 8]));
+        let all = HashMap::from([("click", Take { pcm: &a, wide: false }), ("page", Take { pcm: &b, wide: false }), ("error", Take { pcm: &c, wide: false })]);
         // "level" isn't in the file.
         let mut now = vec![(Sound::Click, 0), (Sound::Page, 0), (Sound::Level, 0)];
-        let mut o = [0i16; 3];
+        let mut o = [0i16; 6];
         mix(&mut o, &mut now, &all, 1.0);
-        assert_eq!(o, [16383, 16383, 8191]);
+        assert_eq!(o, [16383, 16383, 16383, 16383, 8191, 8191]);
         assert_eq!(now, [(Sound::Click, 3)]);
         mix(&mut o, &mut now, &all, 1.0);
-        assert_eq!(o, [8191, 0, 0]);
+        assert_eq!(o, [8191, 8191, 0, 0, 0, 0]);
         assert!(now.is_empty());
         let mut now = vec![(Sound::Error, 0), (Sound::Error, 0)];
         mix(&mut o, &mut now, &all, 1.0);
         assert!(o.iter().all(|x| (26214..32767).contains(x)), "bent, not cut: {o:?}");
         mix(&mut o, &mut now, &all, 0.0);
-        assert_eq!(o, [0; 3]);
+        assert_eq!(o, [0; 6]);
+    }
+    /// The monkey goes from ear to ear first, and its echo is heard to the end.
+    #[test]
+    fn the_monkey_is_wide_and_plays_to_the_end() {
+        let all = unpack(include_bytes!("../assets/sounds.bin")).unwrap();
+        let (d, mut now, mut got) = (&all["monkey"], vec![(Sound::Monkey, 0)], vec![]);
+        while !now.is_empty() {
+            let mut b = [0i16; BLOCK * 2];
+            mix(&mut b, &mut now, &all, 1.0);
+            got.extend(b.chunks_exact(2).map(|x| [x[0], x[1]]));
+        }
+        assert!((d.len()..d.len() + BLOCK).contains(&got.len()));
+        let loud = |from: f32, to: f32, ear: usize| got[(from * RATE as f32) as usize..(to * RATE as f32) as usize].iter().map(|x| x[ear].unsigned_abs()).max().unwrap();
+        for (from, to, ear) in [(0.5, 0.66, 0), (0.74, 0.9, 1), (0.95, 1.13, 0), (1.19, 1.36, 1), (1.48, 1.65, 0), (1.76, 1.93, 1), (2.85, 3.05, 0)] {
+            assert!(loud(from, to, ear) > 3000 && loud(from, to, 1 - ear) == 0, "{from}");
+        }
+        assert!(loud(10.5, 11.5, 0) > 50 && loud(10.5, 11.5, 1) > 50);
     }
     #[test]
     fn the_most_important_sound_is_picked() {

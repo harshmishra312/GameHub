@@ -155,6 +155,8 @@ struct Found {
 
 pub struct Scan {
     pub games: Vec<Game>,
+    /// Not installed, but a store knows its hours.
+    pub away: Vec<Game>,
     pub searched: usize,
     pub ms: u128,
 }
@@ -164,6 +166,10 @@ pub fn scan(s: &Settings, old: &[Game], from: &HashMap<String, String>) -> Scan 
     let t0 = std::time::Instant::now();
     let mut v: Vec<Found> = vec![];
     let entries = uninstall_entries();
+    let before = old;
+    // EA's cache is large, so it is read next to everything else.
+    let mut ea_read = Some(std::thread::spawn(|| crate::hours::ea(&crate::util::known().local)));
+    let mut ea: Option<Vec<crate::hours::Hours>> = None;
     let old: HashMap<&str, &Game> = old.iter().map(|g| (g.key.as_str(), g)).collect();
 
     fn push(v: &mut Vec<Found>, name: &str, source: &str, dir: &str, named: bool) -> Option<usize> {
@@ -188,6 +194,8 @@ pub fn scan(s: &Settings, old: &[Game], from: &HashMap<String, String>) -> Scan 
     let epic = epic_times(&known().local);
     let epic_dirs = epic_installs(&known().local);
     let mut epic_names: Option<HashMap<String, String>> = None;
+    let mut epic_here = std::collections::HashSet::new();
+    let mut gog = None;
     for a in crate::steam::apps() {
         if let Some(i) = push(&mut v, &a.name, "Steam", &a.dir.to_string_lossy(), true) {
             let g = &mut v[i].g;
@@ -225,6 +233,7 @@ pub fn scan(s: &Settings, old: &[Game], from: &HashMap<String, String>) -> Scan 
         push(&mut v, &x.name, "Epic", d.to_string_lossy().trim_start_matches("\\\\?\\"), true);
     }
     let lm = hive("HKLM");
+    let mut gog_ids: HashMap<String, String> = HashMap::new();
     for root in ["SOFTWARE\\WOW6432Node\\GOG.com\\Games", "SOFTWARE\\GOG.com\\Games"] {
         let Ok(k) = lm.open_subkey(root) else { continue };
         for n in k.enum_keys().flatten() {
@@ -235,6 +244,7 @@ pub fn scan(s: &Settings, old: &[Game], from: &HashMap<String, String>) -> Scan 
             }
             if let Some(i) = push(&mut v, &g("gameName"), "GOG", &g("path"), true) {
                 vers.insert(v[i].g.key.clone(), g("ver"));
+                gog_ids.insert(v[i].g.key.clone(), n.clone());
                 if Path::new(&g("exe")).is_file() {
                     v[i].g.exe = g("exe");
                 }
@@ -385,11 +395,18 @@ pub fn scan(s: &Settings, old: &[Game], from: &HashMap<String, String>) -> Scan 
             let known = entries.iter().find(|x| x.dir == g.key).and_then(|x| epic_id(&x.cmd));
             let id = epic_id(&g.launch).or(known).or_else(|| epic_dirs.get(&g.key).cloned())
                 .or_else(|| epic_names.get_or_insert_with(|| epic_titles(&crate::util::known().local)).get(&norm(&g.name)).cloned());
-            if let Some(s) = id.and_then(|i| epic.get(&i)) {
+            if let Some(s) = id.as_ref().and_then(|i| epic.get(i)) {
                 g.steam_minutes = s.0 / 60;
                 g.store_at = s.1;
             }
+            epic_here.extend(id);
         }
+        let time = match g.source.as_str() {
+            "GOG" => gog.get_or_insert_with(crate::hours::gog_times).get(gog_ids.get(&g.key).map_or("", |x| x)).copied(),
+            "EA" => crate::hours::ea_time(ea.get_or_insert_with(|| ea_read.take().and_then(|t| t.join().ok()).unwrap_or_default()), &g.name),
+            _ => None,
+        };
+        if let Some(s) = time { (g.steam_minutes, g.store_at) = (s.0 / 60, s.1) }
         g.name = g.name.replace(['™', '®'], "").trim().to_string();
         if g.uninstall.is_empty() {
             if let Some(x) = entries.iter().find(|x| x.dir == g.key) {
@@ -419,7 +436,13 @@ pub fn scan(s: &Settings, old: &[Game], from: &HashMap<String, String>) -> Scan 
     for g in out.iter_mut().filter(|g| g.studio == "?") {
         if let Some(s) = known.get(&norm(&g.name)) { g.studio = s.clone() }
     }
-    Scan { games: out, searched, ms: t0.elapsed().as_millis() }
+    let ea = ea.unwrap_or_else(|| ea_read.and_then(|t| t.join().ok()).unwrap_or_default());
+    let away = crate::hours::away(&out, before, &times, &ea, &crate::hours::epic(&crate::util::known().local, &epic), &epic_here);
+    // Hidden while it was away: still hidden when it comes back.
+    for g in out.iter_mut().filter(|g| !old.contains_key(g.key.as_str())) {
+        g.hidden |= before.iter().any(|o| o.hidden && crate::hours::is_away(&o.key) && crate::hours::plain(&o.name) == crate::hours::plain(&g.name));
+    }
+    Scan { games: out, away, searched, ms: t0.elapsed().as_millis() }
 }
 
 /// Who made it: Steam's record, then the name Unity games carry, then the program's own details.

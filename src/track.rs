@@ -761,7 +761,7 @@ pub fn ensure() {
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
     // Left by an update; Windows refuses while it still runs.
-    let _ = std::fs::remove_file(crate::config::app_dir().join("GameHub.old.exe"));
+    crate::update::tidy(&crate::config::app_dir());
     if window().is_null() {
         if let Ok(e) = std::env::current_exe() {
             let _ = std::process::Command::new(e).arg("--tray").spawn();

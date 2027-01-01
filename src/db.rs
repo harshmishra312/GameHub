@@ -18,7 +18,7 @@ pub struct Game {
     pub save_dir: String,
     pub hidden: bool,
     pub installed: bool,
-    /// Counted by the store itself: Steam or Epic.
+    /// Counted by the store itself: Steam, Epic, GOG or EA.
     pub steam_minutes: i64,
     /// When the store wrote that number down.
     pub store_at: i64,
@@ -99,9 +99,9 @@ pub struct Stats {
 }
 
 impl Game {
-    /// Steam and Epic count this game themselves.
+    /// The stores count these games themselves.
     pub fn by_store(&self) -> bool {
-        self.steam_minutes > 0 && matches!(self.source.as_str(), "Steam" | "Epic")
+        self.steam_minutes > 0 && matches!(self.source.as_str(), "Steam" | "Epic" | "GOG" | "EA")
     }
     /// Seconds played. The store's own number goes first, plus what was played since the store
     /// wrote it down; `more` is the running session's time that is not saved yet.
@@ -200,6 +200,27 @@ impl Db {
             )
             .map_err(e)?;
         }
+        t.commit().map_err(e)
+    }
+
+    /// Hours of games that aren't installed. They have no sessions, so the calendar doesn't know them.
+    pub fn store_away(&mut self, v: &[Game]) -> R<()> {
+        let t = self.0.transaction().map_err(e)?;
+        for g in v {
+            // A game that was installed once keeps its name and everything else.
+            t.execute(
+                "INSERT INTO games(key,name,source,install_dir,app_id,steam_minutes,store_at,last_played,installed) VALUES(?1,?2,?3,'',?4,?5,?6,?7,0)
+                 ON CONFLICT(key) DO UPDATE SET steam_minutes=?5,store_at=?6,last_played=MAX(last_played,?7),name=CASE WHEN install_dir='' THEN ?2 ELSE name END WHERE installed=0",
+                params![g.key, g.name, g.source, g.app_id, g.steam_minutes, g.store_at, g.last_played]).map_err(e)?;
+        }
+        // Installed again, or the store no longer lists it. A store that isn't there at all right now keeps its games.
+        let keys: std::collections::HashSet<&str> = v.iter().map(|g| g.key.as_str()).collect();
+        let gone: Vec<i64> = {
+            let mut s = t.prepare("SELECT id,key,source FROM games WHERE install_dir='' AND installed=0 AND id NOT IN (SELECT game_id FROM sessions)").map_err(e)?;
+            s.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(e)?.flatten()
+                .filter(|(_, k, s)| crate::hours::is_away(k) && !keys.contains(k.as_str()) && v.iter().any(|g| g.source == *s)).map(|x| x.0).collect()
+        };
+        for id in gone { t.execute("DELETE FROM games WHERE id=?1", [id]).map_err(e)?; }
         t.commit().map_err(e)
     }
 
@@ -409,6 +430,29 @@ mod tests {
         d.store_scan(&[g("a"), g("b")]).unwrap();
         let v = d.games().unwrap();
         assert!(v[0].installed && v[0].hidden && v[0].setup_dir == "X" && v[0].steam_first == 2);
+    }
+    #[test]
+    fn games_without_a_folder_count_but_have_no_sessions() {
+        let mut d = Db::init(Connection::open_in_memory().unwrap()).unwrap();
+        let away = |k: &str, m| Game { key: k.into(), name: k.into(), source: "Steam".into(), steam_minutes: m, store_at: 50, ..Default::default() };
+        let real = Game { source: "Steam".into(), steam_minutes: 10, store_at: 40, ..g("h:\\a") };
+        d.store_scan(&[real.clone()]).unwrap();
+        d.store_away(&[away("steam:1", 60), away("steam:2", 90)]).unwrap();
+        let v = d.games().unwrap();
+        assert_eq!(v.iter().map(|g| (g.key.as_str(), g.installed, g.total(&Stats::default(), 0))).collect::<Vec<_>>(), [("h:\\a", true, 600), ("steam:1", false, 3600), ("steam:2", false, 5400)]);
+        assert!(d.slots(0, i64::MAX / 2).unwrap().is_empty());
+        d.set_hidden(v[1].id, true).unwrap();
+        // The first was uninstalled, 2 is gone, and hiding 1 is remembered.
+        d.store_scan(&[]).unwrap();
+        d.store_away(&[away("h:\\a", 20), away("steam:1", 61)]).unwrap();
+        let v = d.games().unwrap();
+        assert_eq!(v.iter().map(|g| (g.key.as_str(), g.installed, g.hidden, g.steam_minutes, g.install_dir.as_str())).collect::<Vec<_>>(), [("h:\\a", false, false, 20, "h:\\a"), ("steam:1", false, true, 61, "")]);
+        // No Steam right now: nothing is forgotten, and an installed game isn't touched.
+        d.store_away(&[]).unwrap();
+        assert_eq!(d.games().unwrap().len(), 2);
+        d.store_scan(&[real]).unwrap();
+        d.store_away(&[away("h:\\a", 999)]).unwrap();
+        assert_eq!(d.games().unwrap()[0].steam_minutes, 10);
     }
     #[test]
     fn the_store_counts_first() {

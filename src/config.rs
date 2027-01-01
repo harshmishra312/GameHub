@@ -37,6 +37,9 @@ pub struct Settings {
     /// Game and setup folders with a closed eye: everything inside is hidden, also what comes later.
     pub hidden_dirs: Vec<String>,
     pub clips: Clips,
+    pub monkey: Monkey,
+    /// For the picture search, encrypted for this Windows account.
+    pub sgdb_key: String,
 }
 
 /// Screenshots and clips while a game runs.
@@ -79,13 +82,36 @@ pub struct Effects {
     pub play: bool,
     pub metal: bool,
     pub mouse: bool,
-    /// The picture on top of the library moves with the mouse; only while `mouse` is on too.
+    /// The large game pictures move with the mouse; only while `mouse` is on too.
     pub banner: bool,
     pub pages: bool,
     pub level: bool,
+    /// How far the metal rim reaches for the mouse, in percent.
+    pub reach: f32,
 }
 impl Default for Effects {
-    fn default() -> Self { Effects { lights: true, party: true, live: true, play: true, metal: true, mouse: true, banner: true, pages: true, level: true } }
+    fn default() -> Self { Effects { lights: true, party: true, live: true, play: true, metal: true, mouse: true, banner: true, pages: true, level: true, reach: 35.0 } }
+}
+
+/// Looks for people without taste. Each one is asked about once, before it is switched on.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Monkey {
+    /// Switches without the streak of light behind the knob.
+    pub plain: bool,
+    /// The Play button and the back arrow without their rim of metal.
+    pub bare: bool,
+    /// What was already confessed.
+    pub sworn: Vec<String>,
+}
+impl Monkey {
+    pub fn switch(&mut self, what: &str) -> &mut bool { if what == "bare" { &mut self.bare } else { &mut self.plain } }
+    /// "Yes" to the question: switched on, and not asked again.
+    pub fn swear(&mut self, what: &str) {
+        *self.switch(what) = true;
+        if !self.swore(what) { self.sworn.push(what.into()) }
+    }
+    pub fn swore(&self, what: &str) -> bool { self.sworn.iter().any(|x| x == what) }
 }
 
 /// Where the window was left. Kept apart from the settings: it changes often and may be lost.
@@ -133,7 +159,7 @@ impl Default for Settings {
         Settings {
             game_dirs: vec![], setup_dirs: vec![], backup_dir: String::new(), extract_dest: String::new(),
             extract_pw: String::new(), extract_name_from_folder: false, extract_open_done: true,
-            reg_backup: true, to_recycle: true, scan_level: 1, steam_key: String::new(), motion: true, effects: Effects::default(), sounds: true, volume: 50.0, fetch_art: true, draw_art: false, start_min: true, clips: Clips::default(),
+            reg_backup: true, to_recycle: true, scan_level: 1, steam_key: String::new(), motion: true, effects: Effects::default(), sounds: true, volume: 50.0, fetch_art: true, draw_art: false, start_min: true, clips: Clips::default(), monkey: Monkey::default(), sgdb_key: String::new(),
             show_hidden: true, hidden_dirs: vec![],
         }
     }
@@ -234,9 +260,12 @@ mod effect_tests {
         let s = Settings { hidden_dirs: vec!["D:\\Quiet\\".into()], ..s };
         assert!(s.hides("d:\\quiet\\a game") && !s.hides("d:\\quieter\\a game") && !s.hides("d:\\games\\a game"));
         let mut s: Settings = serde_json::from_str(r#"{"effects":{"metal":false}}"#).unwrap();
-        assert!(s.motion && !s.effects.metal && s.effects.mouse && s.effects.banner);
+        assert!(s.motion && !s.effects.metal && s.effects.mouse && s.effects.banner && s.effects.reach == 35.0 && !s.monkey.plain && !s.monkey.swore("plain"));
+        assert!(!s.monkey.bare);
+        s.monkey.swear("bare");
+        assert!(s.monkey.bare && !s.monkey.plain && s.monkey.swore("bare") && !s.monkey.swore("plain"));
         s.effects.party = false;
         let s: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert!(!s.effects.party && !s.effects.metal && s.effects.lights);
+        assert!(!s.effects.party && !s.effects.metal && s.effects.lights && s.monkey.bare);
     }
 }

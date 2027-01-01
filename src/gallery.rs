@@ -1,6 +1,7 @@
 //! Screenshots, clips and recordings, game by game, and a place to watch them.
 //! The folders are read when the page opens or the window comes back, never in between.
 use super::*;
+use super::customize::{numbers, pages};
 use crate::player::{self, Player};
 use std::rc::Rc;
 
@@ -41,14 +42,15 @@ fn kind(file: &str, diary: &std::collections::HashSet<String>) -> Option<(String
     Some((stem.trim_end_matches(" clip").trim_end_matches(" recording").to_string(), what))
 }
 
-/// Everything in the folders of the games, newest first.
-pub fn list(base: &Path) -> Vec<Item> {
+/// Everything in the folders of the games, or in this one of them, newest first.
+pub fn list(base: &Path, only: Option<&str>) -> Vec<Item> {
     let diary: std::collections::HashSet<String> = std::fs::read_to_string(data_dir().join("activity.txt")).unwrap_or_default().lines()
         .filter_map(|l| l.get(21..)?.strip_prefix("clip: ")?.rsplit(['\\', '/']).next().map(|x| x.to_lowercase())).filter(|x| x.ends_with(".mp4")).collect();
     let dirs = |p: &Path| std::fs::read_dir(p).into_iter().flatten().flatten();
     let mut v = vec![];
     for d in dirs(base).filter(|d| d.file_type().is_ok_and(|t| t.is_dir())) {
         let folder = d.file_name().to_string_lossy().to_lowercase();
+        if only.is_some_and(|o| o != folder) { continue }
         for f in dirs(&d.path()) {
             let Some((stamp, what)) = kind(&f.file_name().to_string_lossy(), &diary) else { continue };
             let Ok(m) = f.metadata() else { continue };
@@ -111,7 +113,13 @@ struct Open { item: Item, player: Option<Player>, pic: Option<TextureHandle>, go
 
 pub struct Gallery {
     items: Option<Rc<Vec<Item>>>,
-    looking: bool,
+    /// Whose captures `items` holds: one game's folder, or everything. And what was asked for last.
+    scope: Option<String>,
+    asked: Option<Option<String>>,
+    /// The page of captures on a game's own page.
+    page: usize,
+    /// Opened from a game's page: what was chosen here before, and how far that page was scrolled.
+    from: Option<(Option<String>, Option<What>, f32)>,
     /// The chosen game's group; none for all of them.
     pick: Option<String>,
     only: Option<What>,
@@ -125,13 +133,30 @@ pub struct Gallery {
     pub first: Option<What>,
 }
 impl Default for Gallery {
-    fn default() -> Self { Gallery { items: None, looking: false, pick: None, only: None, open: None, small: HashMap::new(), ask: None, quiet: false, first: None } }
+    fn default() -> Self { Gallery { items: None, scope: None, asked: None, page: 0, from: None, pick: None, only: None, open: None, small: HashMap::new(), ask: None, quiet: false, first: None } }
 }
 impl Gallery {
     /// The page is left: the clip stops and the previews' memory is free again.
-    pub fn leave(&mut self) { if self.items.is_some() || self.looking { *self = Gallery { pick: self.pick.take(), only: self.only, quiet: self.quiet, ..Default::default() } } }
-    pub fn close(&mut self) -> bool { self.open.take().is_some() }
-    pub fn came(&mut self, v: Vec<Item>) { self.items = Some(Rc::new(v)); self.looking = false; self.small.retain(|_, x| x.0.is_some()); }
+    pub fn leave(&mut self) {
+        if self.items.is_none() && self.asked.is_none() { return }
+        let (pick, only) = match self.from.take() { Some((p, o, _)) => (p, o), None => (self.pick.take(), self.only) };
+        *self = Gallery { pick, only, quiet: self.quiet, ..Default::default() }
+    }
+    /// Nothing plays on a game's own page, and only the previews in sight are kept.
+    pub fn rest(&mut self, pass: u64) {
+        self.open = None;
+        if let Some((p, o, _)) = self.from.take() { (self.pick, self.only) = (p, o) }
+        if self.small.len() > 24 { self.small.retain(|_, x| x.1 + 2 >= pass) }
+    }
+    /// Closes what is open. False when that leads back to another page: then to this place on it.
+    pub fn close(&mut self) -> Result<bool, f32> { let was = self.open.take().is_some(); match &self.from { Some(f) if was => Err(f.2), _ => Ok(was) } }
+    pub fn came(&mut self, scope: Option<String>, v: Vec<Item>) {
+        if self.asked.as_ref() != Some(&scope) { return }
+        if self.scope != scope { self.page = 0 }
+        self.items = Some(Rc::new(v));
+        self.scope = scope;
+        self.asked = None;
+        self.small.retain(|_, x| x.0.is_some()); }
     pub fn preview(&mut self, ctx: &Context, p: PathBuf, i: Option<Arc<ColorImage>>) {
         if let (Some(x), Some(i)) = (self.small.get_mut(&p), i) { x.0 = Some(ctx.load_texture("preview", i, TextureOptions::LINEAR)) }
     }
@@ -203,11 +228,55 @@ fn bar(ui: &mut Ui, w: f32, k: f32, t: &str) -> Option<(f32, bool)> {
 }
 
 impl App {
-    pub(super) fn look_for_captures(&mut self) {
-        if self.gal.looking { return }
-        self.gal.looking = true;
+    pub(super) fn look_for_captures(&mut self, scope: Option<String>) {
+        if self.gal.asked.as_ref() == Some(&scope) { return }
+        self.gal.asked = Some(scope.clone());
         let b = crate::clip::base(&self.set.clips);
-        self.bg.run(move || Ev::Captures(list(&b)));
+        self.bg.run(move || { let v = list(&b, scope.as_deref()); Ev::Captures(scope, v) });
+    }
+    /// Looks again at whatever is shown now.
+    pub(super) fn captures_again(&mut self) { if self.gal.items.is_some() { let f = self.gal.scope.clone(); self.look_for_captures(f) } }
+    /// The captures of the game whose page is open: one row at a time, so only those few are ever loaded.
+    /// Gives how much of the window it would like to have for itself; the cards above leave that free.
+    pub(super) fn captures_of(&mut self, g: &Game) -> f32 {
+        if !self.set.clips.shown() { return 0.0 }
+        let f = Some(safe_name(&g.name).to_lowercase());
+        if self.gal.scope != f || self.gal.items.is_none() { self.look_for_captures(f); return 0.0 }
+        if groups(self.gal.items.as_ref().unwrap(), &self.games, self.set.show_hidden).is_empty() { 0.0 } else { 96.0 }
+    }
+    pub(super) fn captures_card(&mut self, ui: &mut Ui) {
+        let all = self.gal.items.clone().unwrap_or_default();
+        let Some(g) = groups(&all, &self.games, self.set.show_hidden).into_iter().next() else { return };
+        let (mut open, mut want) = (false, None);
+        card(ui, |ui| {
+            let w = ui.available_width();
+            let cols = ((w + 12.0) / 212.0).floor().max(1.0) as usize;
+            let cw = (w - 12.0 * (cols as f32 - 1.0)) / cols as f32;
+            let n = g.items.len().div_ceil(cols);
+            ui.horizontal(|ui| {
+                ui.label(bold("Screenshots and clips", 17.0));
+                ui.label(dim(format!("{}  ·  {}", g.items.len(), fmt_bytes(g.bytes))));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    open = ui.button("Open in Gallery").clicked();
+                    // Right to left: the numbers keep their order in a row of their own.
+                    ui.allocate_ui_with_layout(vec2(30.0 * (numbers(self.gal.page, n).len() + 2) as f32, 26.0), Layout::left_to_right(Align::Center), |ui| pages(ui, &mut self.gal.page, n));
+                });
+            });
+            let size = vec2(cw, (cw * 9.0 / 16.0).round() + 52.0);
+            let (area, _) = ui.allocate_exact_size(vec2(w, size.y), Sense::hover());
+            if !ui.is_rect_visible(area) { return }
+            let pass = ui.ctx().cumulative_pass_nr();
+            for (k, i) in g.items.iter().skip(self.gal.page * cols).take(cols).enumerate() {
+                let r = Rect::from_min_size(area.min + vec2(k as f32 * (cw + 12.0), 0.0), size);
+                if self.capture_card(ui, r, &all[*i], None, pass) { want = Some(all[*i].clone()) }
+            }
+        });
+        if !open && want.is_none() { return }
+        let was = (self.gal.pick.take(), self.gal.only.take(), self.at);
+        self.gal.pick = Some(g.key.clone());
+        // The button goes to the gallery for good; a capture comes back here when it is closed.
+        if let Some(x) = want { self.gal.from = Some(was); self.show_capture(&x) }
+        self.page = Page::Gallery;
     }
     fn small(&mut self, p: &Path, pass: u64) -> Option<TextureHandle> {
         if let Some(x) = self.gal.small.get_mut(p) { x.1 = pass; return x.0.clone() }
@@ -234,7 +303,8 @@ impl App {
     }
 
     pub(super) fn gallery_page(&mut self, ui: &mut Ui) {
-        if self.gal.items.is_none() { self.look_for_captures() }
+        // From a game's page only its own captures are known yet.
+        if self.gal.items.is_none() || self.gal.scope.is_some() { self.look_for_captures(None) }
         let all = self.gal.items.clone().unwrap_or_default();
         let gs = groups(&all, &self.games, self.set.show_hidden);
         if let Some(w) = self.gal.first.filter(|_| !all.is_empty()) {
@@ -484,7 +554,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| go = steps(ui, here, shown.len()));
             if x.what == What::Shot { for (k, d) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] { if pressed(k) { go = d } } }
         }
-        if pressed(Key::Escape) { self.gal.open = None; return }
+        if pressed(Key::Escape) { if self.gal.from.is_some() { self.want_back = true; ctx.request_repaint() } else { self.gal.open = None } return }
         if let Some(n) = here.filter(|_| go != 0).and_then(|h| shown.get(h.checked_add_signed(go as isize)?)) { self.show_capture(&all[n.0]) }
     }
 }
@@ -508,6 +578,29 @@ fn steps(ui: &mut Ui, here: Option<usize>, n: usize) -> i32 {
 mod tests {
     use super::*;
     fn item(folder: &str, stamp: &str, what: What) -> Item { Item { path: format!("C:\\c\\{folder}\\{stamp}.x").into(), folder: folder.to_lowercase(), stamp: stamp.into(), what, bytes: 10, len: None } }
+    /// Going from a game's page to one of its captures and back leaves the gallery as it was.
+    #[test]
+    fn a_games_page_borrows_the_gallery() {
+        let mut g = Gallery { pick: Some("other game".into()), ..Default::default() };
+        let one = || Some("a".to_string());
+        g.came(one(), vec![]);
+        assert!(g.items.is_none(), "nobody asked");
+        g.asked = Some(one());
+        g.came(None, vec![]);
+        assert!(g.items.is_none(), "an old answer");
+        g.came(one(), vec![item("A", "1", What::Shot)]);
+        assert_eq!((g.scope.clone(), g.asked.clone()), (one(), None));
+        let was = (g.pick.take(), g.only.take(), 40.0);
+        g.from = Some(was);
+        g.pick = one();
+        g.open = Some(Open { item: item("A", "1", What::Shot), player: None, pic: None, gone: false, drag: None });
+        assert_eq!(g.close(), Err(40.0));
+        g.rest(9);
+        assert_eq!((g.pick.as_deref(), g.from.is_some(), g.items.is_some()), (Some("other game"), false, true));
+        assert_eq!(g.close(), Ok(false));
+        g.leave();
+        assert_eq!((g.pick.as_deref(), g.items.is_some()), (Some("other game"), false));
+    }
     #[test]
     fn kinds_of_files() {
         let d = ["2027-01-01 21-05-17.mp4".to_string()].into();
@@ -539,9 +632,10 @@ mod tests {
             std::fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
             std::fs::write(r.join(f), b"12345").unwrap();
         }
-        let v = list(&r);
+        assert_eq!(list(&r, Some("b")).iter().map(|x| x.what).collect::<Vec<_>>(), [What::Rec]);
+        let v = list(&r, None);
         assert_eq!(v.iter().map(|x| (x.folder.as_str(), x.what, x.bytes, x.len)).collect::<Vec<_>>(), [("a", What::Clip, 5, None), ("b", What::Rec, 5, None), ("a", What::Shot, 5, None)]);
-        assert!(list(&r.join("nowhere")).is_empty());
+        assert!(list(&r.join("nowhere"), None).is_empty());
         std::fs::remove_dir_all(&r).unwrap();
     }
 }

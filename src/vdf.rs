@@ -93,28 +93,33 @@ fn obj(b: &[u8], i: &mut usize, depth: u32) -> Vec<(String, Vdf)> {
     v
 }
 
-pub fn parse_binary(b: &[u8]) -> Vdf {
+pub fn parse_binary(b: &[u8]) -> Vdf { parse_keyed(b, None) }
+/// Steam's app list keeps the words apart and only writes their numbers.
+pub fn parse_keyed(b: &[u8], words: Option<&[String]>) -> Vdf {
     let mut i = 0;
-    Vdf::Obj(bin(b, &mut i, 0).unwrap_or_default())
+    Vdf::Obj(bin(b, &mut i, 0, words).unwrap_or_default())
 }
 
-fn cstr(b: &[u8], i: &mut usize) -> Option<String> {
+pub fn cstr(b: &[u8], i: &mut usize) -> Option<String> {
     let e = b.get(*i..)?.iter().position(|c| *c == 0)?;
     let s = String::from_utf8_lossy(&b[*i..*i + e]).into_owned();
     *i += e + 1;
     Some(s)
 }
 
-fn bin(b: &[u8], i: &mut usize, depth: u32) -> Option<Vec<(String, Vdf)>> {
+fn bin(b: &[u8], i: &mut usize, depth: u32, words: Option<&[String]>) -> Option<Vec<(String, Vdf)>> {
     let mut v = Vec::new();
     while let Some(&t) = b.get(*i) {
         *i += 1;
         if t == 8 || depth > 32 {
             break;
         }
-        let k = cstr(b, i)?;
+        let k = match words {
+            Some(w) => { *i += 4; w.get(u32::from_le_bytes(b.get(*i - 4..*i)?.try_into().ok()?) as usize)?.clone() }
+            None => cstr(b, i)?,
+        };
         let val = match t {
-            0 => Vdf::Obj(bin(b, i, depth + 1)?),
+            0 => Vdf::Obj(bin(b, i, depth + 1, words)?),
             1 => Vdf::Str(cstr(b, i)?),
             2 | 3 | 4 | 6 => {
                 let n = u32::from_le_bytes(b.get(*i..*i + 4)?.try_into().ok()?);

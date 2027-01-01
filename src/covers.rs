@@ -3,7 +3,7 @@
 //! time, each game asked for once, and nothing runs after the list is done.
 use crate::db::Game;
 use crate::icons::{Pic, decode, encode_png};
-use crate::steam::http_get;
+use crate::steam::{http_get, http_with};
 use crate::util::*;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -45,13 +45,135 @@ fn put(f: PathBuf, b: &[u8]) -> Option<()> {
     std::fs::rename(&t, &f).ok()
 }
 
-/// A picture the person chose. It is copied, so the original may be moved.
-pub fn choose(id: i64, from: &std::path::Path) -> Result<(), String> {
-    let b = std::fs::read(from).map_err(|e| format!("Could not read the picture: {e}"))?;
-    if !picture(&b, 64) { return Err("That file is not a picture GameHub can show. PNG and JPG work.".into()) }
-    put(wide_file(id), &b).ok_or("Could not save the picture.")?;
-    set_note(id, "own");
+/// Beside a picture of the person's own: what it was cut from ("src"), where it was cut ("crop"), and the one it took the place of ("was").
+fn beside(id: i64, icon: bool, what: &str) -> PathBuf { dir().join(format!("{id}-{}.{what}", if icon { "icon" } else { "wide" })) }
+fn shown(id: i64, icon: bool) -> PathBuf { if icon { icon_file(id) } else { wide_file(id) } }
+pub fn is_own(id: i64, icon: bool) -> bool { beside(id, icon, "src").is_file() || !icon && note(id).0 == "own" }
+
+/// A picture to work on, never wider or taller than this.
+const WORK: u32 = 2560;
+pub fn open(b: Vec<u8>) -> Result<Pic, String> {
+    let bad = || "That is not a picture GameHub can show. PNG, JPG, WEBP, BMP and ICO work.".to_string();
+    if !picture(&b, 16, 16) { return Err(bad()) }
+    let i = image::ImageReader::new(std::io::Cursor::new(b)).with_guessed_format().ok().and_then(|r| r.decode().ok()).ok_or_else(bad)?;
+    let i = if i.width().max(i.height()) > WORK { i.resize(WORK, WORK, image::imageops::FilterType::Triangle) } else { i }.into_rgba8();
+    Ok(Pic { w: i.width() as usize, h: i.height() as usize, rgba: i.into_raw() })
+}
+/// What a game shows now, uncut if the person cut it, and then with the place as parts of its size.
+pub fn current(id: i64, exe: &str, app: &str, icon: bool) -> Option<(Pic, Option<[f32; 4]>)> {
+    let own = || {
+        let p = open(std::fs::read(beside(id, icon, "src")).ok()?).ok()?;
+        let v: Vec<f32> = std::fs::read_to_string(beside(id, icon, "crop")).ok()?.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        Some((p, v.try_into().ok().filter(|c: &[f32; 4]| c.iter().all(|x| (0.0..=1.0).contains(x)) && c[2] > 0.0 && c[3] > 0.0)))
+    };
+    own().or_else(|| if icon { crate::icons::icon(id, exe) } else { crate::icons::banner(id, app) }.map(|p| (p, None)))
+}
+
+/// How round an icon's corners are, as a part of its size.
+pub const CORNER: f32 = 44.0 / 256.0;
+/// Whole pixels of a frame, inside the picture.
+fn whole(p: &Pic, [x, y, w, h]: [f32; 4]) -> [u32; 4] {
+    let (pw, ph) = (p.w as u32, p.h as u32);
+    let (x, y) = ((x.round().max(0.0) as u32).min(pw - 1), (y.round().max(0.0) as u32).min(ph - 1));
+    [x, y, (w.round().max(1.0) as u32).min(pw - x), (h.round().max(1.0) as u32).min(ph - y)]
+}
+/// A square cut from a solid picture gets round corners; one that is see-through there has its own shape.
+pub fn rounds(p: &Pic, c: [f32; 4]) -> bool {
+    let [x, y, w, h] = whole(p, c);
+    (w as f32 / h as f32 - 1.0).abs() < 0.03 && [(x, y), (x + w - 1, y), (x, y + h - 1), (x + w - 1, y + h - 1)].iter().all(|(x, y)| p.rgba[(*y as usize * p.w + *x as usize) * 4 + 3] > 200)
+}
+fn jpg(i: &image::RgbaImage, quality: u8) -> Option<Vec<u8>> {
+    // What is see-through gets GameHub's own dark blue.
+    let rgb = image::RgbImage::from_fn(i.width(), i.height(), |x, y| { let q = i.get_pixel(x, y); let a = q[3] as u32; image::Rgb([0, 1, 2].map(|k| ((q[k] as u32 * a + [22, 27, 50][k] * (255 - a)) / 255) as u8)) });
+    let mut o = vec![];
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut o, quality).encode_image(&rgb).ok()?;
+    Some(o)
+}
+fn cut(p: &Pic, c: [f32; 4], icon: bool) -> Option<Vec<u8>> {
+    use image::imageops::*;
+    let i = image::RgbaImage::from_raw(p.w as u32, p.h as u32, p.rgba.clone())?;
+    let [x, y, w, h] = whole(p, c);
+    let k = crop_imm(&i, x, y, w, h).to_image();
+    if !icon { return jpg(&if w > 1920 { resize(&k, 1920, (h * 1920 / w).max(1), FilterType::Triangle) } else { k }, 90) }
+    let z = 256.0 / w.max(h) as f32;
+    // A hair off square is square; anything else stands in the middle, never stretched.
+    let (nw, nh) = if rounds(p, c) { (256, 256) } else { ((w as f32 * z).round().max(1.0) as u32, (h as f32 * z).round().max(1.0) as u32) };
+    let k = resize(&k, nw, nh, FilterType::CatmullRom);
+    let mut o = image::RgbaImage::new(256, 256);
+    replace(&mut o, &k, ((256 - nw) / 2) as i64, ((256 - nh) / 2) as i64);
+    if rounds(p, c) { round(&mut o) }
+    encode_png(&Pic { w: 256, h: 256, rgba: o.into_raw() })
+}
+/// Takes a picture of the person's own into use, cut at this place (in its pixels).
+pub fn keep(id: i64, icon: bool, p: &Pic, c: [f32; 4]) -> Result<(), String> {
+    let bad = "Could not save the picture.";
+    let out = cut(p, c, icon).ok_or(bad)?;
+    let solid = p.rgba.chunks_exact(4).all(|q| q[3] == 255);
+    let src = if solid { image::RgbaImage::from_raw(p.w as u32, p.h as u32, p.rgba.clone()).and_then(|i| jpg(&i, 93)) } else { encode_png(p) }.ok_or(bad)?;
+    if !is_own(id, icon) { let _ = std::fs::copy(shown(id, icon), beside(id, icon, "was")); }
+    put(beside(id, icon, "src"), &src).ok_or(bad)?;
+    let (w, h) = (p.w as f32, p.h as f32);
+    put(beside(id, icon, "crop"), format!("{} {} {} {}", c[0] / w, c[1] / h, c[2] / w, c[3] / h).as_bytes()).ok_or(bad)?;
+    put(shown(id, icon), &out).ok_or(bad)?;
+    if !icon { set_note(id, "own") }
     Ok(())
+}
+/// Back to what was there before; if that was nothing, it may be looked for again.
+pub fn back(id: i64, icon: bool) {
+    for w in ["src", "crop"] { let _ = std::fs::remove_file(beside(id, icon, w)); }
+    if std::fs::rename(beside(id, icon, "was"), shown(id, icon)).is_ok() {
+        if !icon { set_note(id, "store") }
+    } else {
+        let _ = std::fs::remove_file(shown(id, icon));
+        if !icon { let _ = std::fs::remove_file(note_file(id)); }
+    }
+}
+
+/// One picture on SteamGridDB: in full, and small.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Art { pub url: String, pub thumb: String }
+/// What can be a key; it goes into a header, so nothing else may.
+pub fn good_key(k: &str) -> bool { (16..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric()) }
+fn sgdb(key: &str, path: &str) -> Result<Value, String> {
+    if !good_key(key) { return Err("The SteamGridDB key can't be read. Remove it in Settings and save it again.".into()) }
+    let (c, b) = http_with("www.steamgriddb.com", &format!("/api/v2/{path}"), Some(format!("Authorization: Bearer {key}\r\n")), 4 << 20)?;
+    match c {
+        200 => serde_json::from_slice(&b).map_err(|e| e.to_string()),
+        401 | 403 => Err("SteamGridDB doesn't accept this key. Settings, Game pictures, can remove it.".into()),
+        404 => Ok(Value::Null),
+        _ => Err(format!("SteamGridDB answered with code {c}. Try again in a while.")),
+    }
+}
+fn games_in(v: &Value) -> Vec<(u64, String)> {
+    v["data"].as_array().into_iter().flatten().filter_map(|g| Some((g["id"].as_u64()?, g["name"].as_str()?.to_string()))).take(20).collect()
+}
+/// Only addresses of SteamGridDB itself count.
+fn place(u: &str) -> Option<(&str, &str)> {
+    let (h, p) = u.strip_prefix("https://")?.split_once('/')?;
+    (h.ends_with(".steamgriddb.com") && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')).then(|| (h, &u[8 + h.len()..])).filter(|_| !p.is_empty())
+}
+fn art_in(v: &Value) -> Vec<Art> {
+    v["data"].as_array().into_iter().flatten().filter_map(|a| Some(Art { url: a["url"].as_str()?.into(), thumb: a["thumb"].as_str()?.into() })).filter(|a| place(&a.url).is_some() && place(&a.thumb).is_some()).collect()
+}
+pub fn find_games(key: &str, name: &str) -> Result<Vec<(u64, String)>, String> {
+    let v = games_in(&sgdb(key, &format!("search/autocomplete/{}", enc(name)))?);
+    // Editions and repacks are only known by the plain name.
+    if v.is_empty() && plain(name) != name { return Ok(games_in(&sgdb(key, &format!("search/autocomplete/{}", enc(&plain(name))))?)) }
+    Ok(v)
+}
+/// Icons, and square covers after them; or the wide pictures.
+pub fn find_art(key: &str, game: u64, icon: bool) -> Result<Vec<Art>, String> {
+    let all = "types=static&nsfw=false&humor=false";
+    if !icon { return Ok(art_in(&sgdb(key, &format!("heroes/game/{game}?{all}"))?)) }
+    let mut v = art_in(&sgdb(key, &format!("icons/game/{game}?{all}"))?);
+    v.extend(art_in(&sgdb(key, &format!("grids/game/{game}?{all}&dimensions=512x512,1024x1024"))?));
+    Ok(v)
+}
+pub fn get_art(u: &str) -> Result<Pic, String> {
+    let (h, p) = place(u).ok_or("That address is not one of SteamGridDB's.")?;
+    let (c, b) = http_get(h, p, None, 32 << 20)?;
+    if c != 200 { return Err(format!("SteamGridDB answered with code {c}.")) }
+    open(b)
 }
 /// Takes the picture away and does not fetch one again.
 pub fn remove(id: i64) {
@@ -59,8 +181,8 @@ pub fn remove(id: i64) {
     set_note(id, "off");
 }
 
-fn picture(b: &[u8], min_w: u32) -> bool {
-    image::ImageReader::new(std::io::Cursor::new(b)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok()).is_some_and(|(w, h)| w >= min_w && h >= 32 && w < 12000 && h < 12000)
+fn picture(b: &[u8], min_w: u32, min_h: u32) -> bool {
+    image::ImageReader::new(std::io::Cursor::new(b)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok()).is_some_and(|(w, h)| w >= min_w && h >= min_h && w < 12000 && h < 12000)
 }
 
 fn enc(s: &str) -> String {
@@ -143,7 +265,7 @@ fn from_steam(g: &Game) -> Result<Option<(Option<Vec<u8>>, Option<String>)>, Str
     let Some(a) = assets(&v) else { return Ok(None) };
     for p in &a.wide {
         let (c, b) = http_get("shared.akamai.steamstatic.com", p, None, 12 << 20)?;
-        if c == 200 && picture(&b, 400) { return Ok(Some((Some(b), a.tall))) }
+        if c == 200 && picture(&b, 400, 32) { return Ok(Some((Some(b), a.tall))) }
     }
     Ok(Some((None, a.tall)))
 }
@@ -165,19 +287,23 @@ fn square(p: Pic) -> Option<Pic> {
     let (x, y) = ((i.width() - s) / 2, (i.height() - s) / 2);
     let c = image::imageops::crop_imm(&i, x, y, s, s).to_image();
     let mut c = image::imageops::resize(&c, 256, 256, image::imageops::FilterType::Triangle);
-    let r = 44.0f32;
+    round(&mut c);
+    Some(Pic { w: 256, h: 256, rgba: c.into_raw() })
+}
+/// Rounds the corners of an icon of 256 by 256.
+fn round(c: &mut image::RgbaImage) {
+    let r = 256.0 * CORNER;
     for (x, y, q) in c.enumerate_pixels_mut() {
         let f = |v: u32| { let v = v as f32 + 0.5; (r - v).max(v - (256.0 - r)).max(0.0) };
         q[3] = (q[3] as f32 * (r + 0.5 - f(x).hypot(f(y))).clamp(0.0, 1.0)) as u8;
     }
-    Some(Pic { w: 256, h: 256, rgba: c.into_raw() })
 }
 
 /// A banner in GameHub's own style. Only the game's name is sent.
 fn drawn(g: &Game) -> Result<Vec<u8>, String> {
     let t = format!("flat 2D vector illustration, wide cinematic banner inspired by the video game title '{}', one clear subject on the right side, left half plain dark navy, midnight blue, violet and magenta neon with warm amber light, no text, no letters, no logo", plain(&g.name));
     let (c, b) = http_get("image.pollinations.ai", &format!("/prompt/{}?width=1200&height=400&nologo=true&safe=true&seed={}", enc(&t), g.id), None, 8 << 20)?;
-    if c == 200 && picture(&b, 400) { Ok(b) } else { Err(format!("the drawing service answered with code {c}")) }
+    if c == 200 && picture(&b, 400, 32) { Ok(b) } else { Err(format!("the drawing service answered with code {c}")) }
 }
 
 /// Which games still need something. Hidden games are never asked about.
@@ -269,6 +395,36 @@ mod tests {
         assert!(assets(&json!({"response": {}})).is_none());
         assert!(is_game(&json!({"response": {"store_items": [{"type": 0}]}})));
         assert!(!is_game(&json!({"response": {"store_items": [{"type": 11}]}})) && !is_game(&json!({"response": {}})));
+    }
+    #[test]
+    fn answers_from_the_picture_search() {
+        assert_eq!(games_in(&json!({"success": true, "data": [{"id": 7, "name": "A"}, {"name": "no id"}]})), [(7, "A".to_string())]);
+        assert!(games_in(&Value::Null).is_empty());
+        let a = |u: &str, t: &str| json!({"data": [{"url": u, "thumb": t}]});
+        let ok = "https://cdn2.steamgriddb.com/hero/1.png";
+        assert_eq!(art_in(&a(ok, ok)), [Art { url: ok.into(), thumb: ok.into() }]);
+        for u in ["http://cdn2.steamgriddb.com/a.png", "https://evil.com/a.png", "https://steamgriddb.com.evil.com/a", "https://evil.com/.steamgriddb.com/a", "https://u@cdn2.steamgriddb.com/a", "https://cdn2.steamgriddb.com/"] { assert!(art_in(&a(ok, u)).is_empty() && art_in(&a(u, ok)).is_empty(), "{u}") }
+        assert_eq!(place(ok), Some(("cdn2.steamgriddb.com", "/hero/1.png")));
+        assert!(good_key(&"a1".repeat(16)) && !good_key("short") && !good_key(&format!("{}\r\nX: y", "a1".repeat(16))));
+    }
+    #[test]
+    fn own_pictures_are_cut_and_never_stretched() {
+        // Left half red, right half blue.
+        let p = |a: u8| Pic { w: 400, h: 200, rgba: (0..400 * 200).flat_map(|i| if i % 400 < 200 { [255, 0, 0, a] } else { [0, 0, 255, a] }).collect() };
+        let see = |b: Vec<u8>| decode(b, 9999).unwrap();
+        let at = |p: &Pic, x: usize, y: usize| <[u8; 4]>::try_from(&p.rgba[(y * p.w + x) * 4..][..4]).unwrap();
+        let i = see(cut(&p(255), [200.0, 0.0, 200.0, 200.0], true).unwrap());
+        assert_eq!((i.w, i.h, at(&i, 128, 128), at(&i, 0, 0)[3]), (256, 256, [0, 0, 255, 255], 0));
+        // Wider than high: bars above and below, and nothing is rounded.
+        let i = see(cut(&p(255), [0.0, 0.0, 400.0, 200.0], true).unwrap());
+        assert_eq!((at(&i, 128, 20)[3], at(&i, 0, 70), at(&i, 255, 190)), (0, [255, 0, 0, 255], [0, 0, 255, 255]));
+        let w = see(cut(&p(255), [0.0, 50.0, 400.0, 100.0], false).unwrap());
+        assert_eq!((w.w, w.h), (400, 100));
+        assert!(at(&w, 20, 50)[0] > 240 && at(&w, 380, 50)[2] > 240);
+        // See-through becomes dark blue, and a frame that hangs over the edge is brought back.
+        let w = see(cut(&p(0), [390.0, 190.0, 50.0, 50.0], false).unwrap());
+        assert!((w.w, w.h) == (10, 10) && at(&w, 5, 5)[2] < 60);
+        assert!(open(b"no picture".to_vec()).is_err());
     }
     #[test]
     fn posters_become_round_squares() {

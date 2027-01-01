@@ -54,6 +54,39 @@ fn behind(s: &Slot, p: &Piece, off: i64) -> Vec<(i64, i64)> {
     let z = s.start + off - p.day * 86400;
     s.gaps().into_iter().map(|(a, b)| ((a + z).max(p.from), (b + z).min(p.to))).filter(|(a, b)| b > a).collect()
 }
+/// 2027-01-31
+pub fn iso(day: i64) -> String { let (y, m, d) = civil(day); format!("{y}-{m:02}-{d:02}") }
+/// Sessions as text a program can read. `v` has the shown name of each game.
+fn export_text(v: &[(String, Slot)], first: i64, days: i64, off: i64) -> String {
+    let at = |t: i64| { let t = t + off; format!("{} {:02}:{:02}", iso(t.div_euclid(86400)), t.rem_euclid(86400) / 3600, t.rem_euclid(3600) / 60) };
+    let len = |s: i64| format!("{}:{:02}", s / 3600, s % 3600 / 60);
+    let safe = |t: &str| t.replace('|', "\\|").replace(['\r', '\n'], " ");
+    let mut sums: HashMap<&str, (i64, i64)> = HashMap::new();
+    for (n, s) in v { let x = sums.entry(n).or_default(); x.0 += s.secs; x.1 += 1; }
+    let mut sums: Vec<_> = sums.into_iter().collect();
+    sums.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+    let mut t = format!("# Games played from {} to {}\n\n- Made by GameHub. Times are local (UTC{}{:02}:{:02}), lengths are hours:minutes.\n- {} sessions, {} in total\n- A session that runs past the first or last midnight is listed whole.\n\n## Per game\n\n| Game | Played | Sessions |\n|---|---|---|\n",
+        iso(first), iso(first + days - 1), if off < 0 { '-' } else { '+' }, off.abs() / 3600, off.abs() % 3600 / 60, v.len(), len(v.iter().map(|x| x.1.secs).sum()));
+    for (n, (s, c)) in sums { t += &format!("| {} | {} | {c} |\n", safe(n), len(s)) }
+    t += "\n## Every session\n\n| Game | From | To | Length | In the background | Played with |\n|---|---|---|---|---|---|\n";
+    for (n, s) in v {
+        let mates = s.mates.iter().map(|m| safe(&m.0)).collect::<Vec<_>>().join(", ");
+        t += &format!("| {} | {} | {} | {} | {} | {mates} |\n", safe(n), at(s.start), if s.playing { "still playing".into() } else { at(s.start + s.secs) }, len(s.secs), len(s.behind()));
+    }
+    t
+}
+/// Day, month and year to choose from.
+fn date_row(ui: &mut Ui, key: &str, day: &mut i64, from: i64, to: i64) {
+    let (mut y, mut m, mut d) = civil(*day);
+    let long = |y, m| if m == 12 { 31 } else { from_civil(y, m + 1, 1) - from_civil(y, m, 1) };
+    ui.horizontal(|ui| {
+        ui.add_sized([44.0, 30.0], Label::new(dim(key)));
+        ComboBox::from_id_salt((key, "d")).width(64.0).selected_text(d.to_string()).show_ui(ui, |ui| for x in 1..=long(y, m) { ui.selectable_value(&mut d, x, x.to_string()); });
+        ComboBox::from_id_salt((key, "m")).width(124.0).selected_text(MONTHS_LONG[m as usize - 1]).show_ui(ui, |ui| for x in 1..=12 { ui.selectable_value(&mut m, x, MONTHS_LONG[x as usize - 1]); });
+        ComboBox::from_id_salt((key, "y")).width(84.0).selected_text(y.to_string()).show_ui(ui, |ui| for x in civil(from).0..=civil(to).0 { ui.selectable_value(&mut y, x, x.to_string()); });
+    });
+    *day = from_civil(y, m, d.min(long(y, m))).clamp(from, to);
+}
 const GRAY: Color32 = Color32::from_rgb(98, 102, 118);
 pub fn round_arrow(ui: &mut Ui, right: bool, on: bool, tip: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), if on { Sense::click() } else { Sense::hover() });
@@ -114,6 +147,48 @@ impl App {
         self.page = Page::Calendar;
         self.go_day(day);
         self.cal_week = week;
+    }
+    /// What goes into the file: as in the calendar, so hidden games are unnamed or left out.
+    fn exported(&mut self, first: i64, days: i64) -> Vec<(String, Slot)> {
+        let v = self.slots(first, days);
+        let mut v: Vec<(String, Slot)> = self.drawn(&v).iter().map(|s| if self.unseen(s) { (HIDDEN.into(), Slot { mates: vec![], ..s.clone() }) } else { (s.name.clone(), s.clone()) }).collect();
+        v.sort_by_key(|x| x.1.start);
+        v
+    }
+    pub(super) fn export(&mut self, first: i64, days: i64, to: &Path) {
+        let t = export_text(&self.exported(first, days), first, days, utc_offset());
+        match std::fs::write(to, t) {
+            Ok(()) => { self.export = None; self.did(format!("Saved as {}", to.file_name().unwrap_or_default().to_string_lossy())) }
+            Err(e) => self.say(format!("Could not save the file: {e}"), BAD),
+        }
+    }
+    /// Chooses the days for the file.
+    fn export_box(&mut self, ui: &mut Ui) {
+        let Some((mut a, mut b)) = self.export else { return };
+        let today = Self::today();
+        let begin = self.db.first_session().map_or(today, |f| (f + utc_offset()).div_euclid(86400)).min(today);
+        (a, b) = (a.max(begin), b.clamp(begin, today));
+        let (mut save, mut close) = (false, false);
+        let m = Modal::new(Id::unique("export")).frame(popup()).show(ui.ctx(), |ui| {
+            ui.set_width(430.0);
+            ui.spacing_mut().item_spacing.y = 12.0;
+            ui.label(bold("Export the calendar", 20.0));
+            ui.horizontal(|ui| for (n, from) in [("7 days", today - 6), ("30 days", today - 29), ("This year", from_civil(civil(today).0, 1, 1)), ("Everything", begin)] {
+                // Longer than there is anything: that is "Everything".
+                if from <= begin && n != "Everything" { continue }
+                if ui.selectable_label(a == from && b == today, n).clicked() { (a, b) = (from, today) }
+            });
+            date_row(ui, "From", &mut a, begin, today);
+            date_row(ui, "To", &mut b, begin, today);
+            let v = if a <= b { self.exported(a, b - a + 1) } else { vec![] };
+            ui.label(dim(if a > b { "The first day is after the last one.".into() } else if v.is_empty() { "Nothing was played in these days.".into() } else { format!("{} session{}, {}", v.len(), if v.len() == 1 { "" } else { "s" }, fmt_dur(v.iter().map(|x| x.1.secs).sum())) }));
+            ui.horizontal(|ui| {
+                save = primary(ui, !v.is_empty(), "Save as…");
+                close = ui.button("Cancel").clicked();
+            });
+        });
+        self.export = Some((a, b)).filter(|_| !close && !m.should_close());
+        if save { self.bg.pick(Pick::Export(a, b - a + 1), false) }
     }
     fn go_day(&mut self, day: i64) {
         self.cal_day = day.min(Self::today());
@@ -235,7 +310,12 @@ impl App {
                 ui.add_space(6.0);
                 if ui.button("Today").clicked() { self.go_day(today) }
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(14.0);
+                if ui.button("Export…").clicked() { self.export = Some((first, (first + days - 1).min(today))) }
+            });
         });
+        self.export_box(ui);
         ui.add_space(6.0);
         // A click above may just have changed it.
         let (first, days) = range(self);
@@ -504,6 +584,17 @@ mod tests {
     use super::*;
     fn s(start: i64, secs: i64) -> Slot {
         Slot { start, secs, ..Default::default() }
+    }
+    #[test]
+    fn the_file_has_every_session() {
+        let d = 20_000 * 86400;
+        let a = Slot { front: Some(3600), mates: vec![("A|B".into(), None)], ..s(d + 82800, 7200) };
+        let t = export_text(&[("One | Two".into(), a), ("Other".into(), s(d + 90000, 300)), ("Other".into(), Slot { playing: true, ..s(d + 95000, 60) })], 20_000, 2, 0);
+        assert!(t.starts_with("# Games played from 2024-10-04 to 2024-10-05\n"), "{t}");
+        assert!(t.contains("| One \\| Two | 2024-10-04 23:00 | 2024-10-05 01:00 | 2:00 | 1:00 | A\\|B |\n"), "{t}");
+        assert!(t.contains("UTC+00:00") && t.contains("3 sessions, 2:06 in total") && t.contains("| Other | 0:06 | 2 |\n") && t.contains("| still playing | 0:01 |"), "{t}");
+        // Two hours and a half behind: the same moment has another date.
+        assert!(export_text(&[("X".into(), s(d, 60))], 20_000, 1, -9000).contains("UTC-02:30") && export_text(&[("X".into(), s(d, 60))], 20_000, 1, -9000).contains("| 2024-10-03 21:30 |"));
     }
     #[test]
     fn pieces_split_at_midnight_and_sit_side_by_side() {

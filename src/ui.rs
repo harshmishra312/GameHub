@@ -20,8 +20,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 #[path = "calendar.rs"]
 mod calendar;
+use calendar::iso;
 #[path = "gallery.rs"]
 mod gallery;
+#[path = "customize.rs"]
+mod customize;
 
 // Midnight blue lit by two lamps: a cool one top right and a warm one bottom left.
 pub const BG: Color32 = Color32::from_rgb(12, 15, 30);
@@ -61,10 +64,11 @@ pub enum Ev {
     Update(Result<Option<String>, String>),
     Picked(Pick, PathBuf),
     /// Every capture there is, a small preview of one, and a screenshot in full.
-    Captures(Vec<gallery::Item>),
+    Captures(Option<String>, Vec<gallery::Item>),
     Preview(PathBuf, Option<Arc<ColorImage>>),
     Photo(PathBuf, Option<Arc<ColorImage>>),
     Wiz(WizEv),
+    Custom(u64, customize::News),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -78,6 +82,8 @@ pub enum Pick {
     GameSetup(i64),
     GameSaves(i64),
     Cover(i64),
+    /// The calendar as a file: first day, number of days.
+    Export(i64, i64),
 }
 
 #[derive(Clone)]
@@ -99,8 +105,9 @@ impl Bg {
         std::thread::spawn(move || {
             let d = rfd::FileDialog::new();
             let r = match (p, file) {
-                (Pick::Cover(_), _) => d.add_filter("Pictures", &["png", "jpg", "jpeg"]).pick_file(),
+                (Pick::Cover(_), _) => d.add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp", "ico"]).pick_file(),
                 (_, true) => d.add_filter("Archives", &["zip", "7z", "rar", "001", "exe"]).pick_file(),
+                (Pick::Export(a, n), _) => d.add_filter("Markdown", &["md"]).set_file_name(format!("GameHub {} to {}.md", iso(a), iso(a + n - 1))).save_file(),
                 _ => d.pick_folder(),
             };
             if let Some(x) = r {
@@ -178,11 +185,18 @@ struct Extract {
     pw: String,
     /// The password is readable. Never kept: it is hidden again the next time.
     show_pw: bool,
-    remember: bool,
+    /// The password that is saved; empty when there is none.
+    saved: String,
     running: Option<Arc<AtomicBool>>,
     log: Vec<String>,
     progress: Option<(String, u8)>,
     end: Option<Result<PathBuf, Fail>>,
+}
+impl Extract {
+    /// Whether the password in the box is the saved one, whether the two differ, and how to say it.
+    fn kept(&self) -> (bool, bool, &'static str) {
+        if self.pw != self.saved { (false, true, "Password not saved") } else if self.saved.is_empty() { (false, false, "Remember it") } else { (true, false, "Password saved") }
+    }
 }
 
 struct App {
@@ -201,6 +215,8 @@ struct App {
     search: String,
     /// "" all, "hidden", or a store name.
     show: String,
+    /// Among the hidden ones, only this store's.
+    show_hid: String,
     sort: Sort,
     setups: Option<Vec<Setup>>,
     extracted: HashMap<String, String>,
@@ -209,6 +225,15 @@ struct App {
     deleting: Option<PathBuf>,
     watch: Option<crate::setups::Watch>,
     gal: gallery::Gallery,
+    custom: Option<customize::Custom>,
+    sgdb_box: String,
+    /// How large the strip on top of a game's page was last drawn.
+    strip: Vec2,
+    /// The picture of the question that comes before a choice without taste.
+    /// The picture, and which switch is asked about.
+    monkey: Option<(TextureHandle, &'static str)>,
+    /// The days chosen in the calendar's export window.
+    export: Option<(i64, i64)>,
     week: Vec<(i64, i64)>,
     art: HashMap<&'static str, Option<TextureHandle>>,
     scanning: bool,
@@ -570,6 +595,40 @@ fn playing_pill(ui: &mut Ui, col: Color32, secs: i64, t: f32) {
     let (c, _) = ui.allocate_exact_size(vec2(130.0, 40.0), Sense::hover());
     motion::rolling(ui.painter(), Id::unique("pill-clock"), c.left_center(), &fmt_clock(secs), 27.0, TEXT);
 }
+/// In the top right corner of a game's picture, because that is what it changes.
+fn customize_button(ui: &mut Ui, strip: Rect) -> bool {
+    let r = Rect::from_min_size(pos2(strip.right() - 142.0, strip.top() + 14.0), vec2(128.0, 34.0));
+    let resp = ui.interact(r, Id::unique("customize-button"), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Customize"));
+    let h = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
+    let p = ui.painter();
+    p.rect(r, 17.0, BG.gamma_multiply(0.72).lerp_to_gamma(HOVER, h), Stroke::new(1.0, HOVER.lerp_to_gamma(WARM, h)), StrokeKind::Inside);
+    // A picture with crop marks.
+    let (c, s) = (pos2(r.left() + 23.0, r.center().y), Stroke::new(1.7, WARM));
+    p.add(Shape::line(vec![c + vec2(-4.0, -8.0), c + vec2(-4.0, 4.0), c + vec2(8.0, 4.0)], s));
+    p.add(Shape::line(vec![c + vec2(-8.0, -4.0), c + vec2(4.0, -4.0), c + vec2(4.0, 8.0)], s));
+    p.text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, "Customize", FontId::new(14.5, FontFamily::Name("bold".into())), TEXT);
+    resp.on_hover_text("Choose the icon and the background").on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+/// Pops up beside a password that isn't saved; `k` is how much of it is there.
+fn save_button(ui: &mut Ui, k: f32, t: &str) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, t));
+    let h = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
+    let p = ui.painter().with_clip_rect(ui.clip_rect());
+    glow(&p, r.center(), 30.0 * k, WARM.gamma_multiply((0.2 + 0.25 * h) * k.min(1.0)));
+    p.circle(r.center(), 16.0 * k, CARD.lerp_to_gamma(HOVER, h), Stroke::new(1.4, WARM));
+    if k > 0.6 { crate::wizard::paint_glyph(&p, r.center(), Glyph::Disk, WARM.gamma_multiply(((k - 0.6) / 0.4).min(1.0))) }
+    resp.on_hover_text(t).on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+/// The stores that hidden games run from, with how many; the first stands for all of them.
+fn hidden_stores(games: &[Game]) -> Vec<(&str, usize)> {
+    let mut v: Vec<&str> = games.iter().filter(|g| g.installed && g.hidden).map(crate::library::runs_from).collect();
+    v.sort();
+    let mut o = vec![("", v.len())];
+    for s in v { match o.last_mut() { Some(x) if x.0 == s => x.1 += 1, _ => o.push((s, 1)) } }
+    o
+}
 /// The same shape as Play, but quiet.
 fn folder_button(ui: &mut Ui) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(164.0, 40.0), Sense::click());
@@ -629,7 +688,9 @@ fn ready(p: &Pic) -> Arc<ColorImage> {
 /// Looks for games and writes the result down, all in the background.
 fn scan(s: &Settings, g: &[Game], x: &HashMap<String, String>) -> Result<(), String> {
     let r = crate::library::scan(s, g, x);
-    Db::open()?.store_scan(&r.games)
+    let mut d = Db::open()?;
+    d.store_scan(&r.games)?;
+    d.store_away(&r.away)
 }
 /// The icon's own colour, used as light behind it.
 fn tint(p: &Pic) -> Color32 {
@@ -772,8 +833,8 @@ impl App {
         let pw = unprotect(&set.extract_pw).unwrap_or_default();
         let mut a = App {
             db, games: vec![], secret: Default::default(), stats: HashMap::new(), page: Page::Library, rx, icon_tx, icons: asked.into_iter().map(|i| (i, None)).collect(), tints: HashMap::new(), blended: false, banner: (top, None),
-            search: String::new(), show: place.show.clone(), sort: Sort::from(&place.sort), setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, gal: Default::default(), week: vec![], art: art.into_iter().map(|n| (n, None)).collect(), scanning: true, view: None, dash: None,
-            ex: Extract { source: String::new(), chosen: false, remember: !pw.is_empty(), pw, show_pw: false, running: None, log: vec![], progress: None, end: None },
+            search: String::new(), show: place.show.clone(), show_hid: String::new(), sort: Sort::from(&place.sort), setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, gal: Default::default(), custom: None, sgdb_box: String::new(), strip: vec2(926.0, 206.0), monkey: None, export: None, week: vec![], art: art.into_iter().map(|n| (n, None)).collect(), scanning: true, view: None, dash: None,
+            ex: Extract { source: String::new(), chosen: false, saved: pw.clone(), pw, show_pw: false, running: None, log: vec![], progress: None, end: None },
             wiz: None, toast: None, swept: None, turn: Arc::default(), waiting: None, needs_steam: HashMap::new(), updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, live: None, refreshed: false, checking: true, ask_update: false, got: None, asked: None, days: place.dash_days.unwrap_or(30), dash_weeks: place.dash_weeks, strip_day: None, cal_week: place.cal_week, cal_day: App::today(), cal_month: { let c = civil(App::today()); (c.0, c.1) }, cal_jump: place.page != "calendar" || place.scroll <= 0.0, cal: HashMap::new(), hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), searches: place.searches.clone(), search_open: false, at: 0.0, restore: Some(place.scroll).filter(|s| *s > 0.0), filling: false, backdrop: (None, None), moved: None, entered: (None, 0.0), since: 9.0, level: place.level, level_up: None, order: vec![], glide: (-9.0, HashMap::new()), place, bg, set,
         };
         a.reload();
@@ -796,6 +857,7 @@ impl App {
         match std::env::var("GAMEHUB_PAGE").unwrap_or_default().as_str() {
             "dash" => a.page = Page::Dashboard,
             "cal" => a.page = Page::Calendar,
+            "export" => { a.page = Page::Calendar; a.export = Some((App::today() - 29, App::today())) }
             "extract" => a.page = Page::Extract,
             "setups" => a.page = Page::Setups,
             "gallery" => a.page = Page::Gallery,
@@ -804,11 +866,13 @@ impl App {
             "search" => a.search_open = true,
             "hidden" => a.show = "hidden".into(),
             "settings" => a.page = Page::Settings,
-            n if n.starts_with("game:") || n.starts_with("un:") || n.starts_with("backup:") || n.starts_with("play:") => {
+            "monkey" => { a.page = Page::Settings; a.ask_monkey("plain") }
+            n if n.starts_with("game:") || n.starts_with("icon:") || n.starts_with("wide:") || n.starts_with("un:") || n.starts_with("backup:") || n.starts_with("play:") => {
                 let (k, n) = n.split_once(':').unwrap();
                 if let Some(id) = a.games.iter().find(|g| g.name == n).map(|g| g.id) {
                     a.open(id);
                     if k == "play" { if let Some(g) = a.game(id).cloned() { a.play(&g) } }
+                    if k == "icon" || k == "wide" { a.customize(id, if k == "icon" { customize::Side::Icon } else { customize::Side::Wide }) }
                     if k == "backup" {
                         if let Some(v) = &mut a.view { v.backing = true }
                         a.find_saves(id);
@@ -1052,7 +1116,10 @@ impl App {
         }
     }
     fn go_back(&mut self) {
-        if self.page == Page::Gallery && self.gal.close() { return }
+        if self.monkey.take().is_some() { return }
+        if let Some(c) = &self.custom { if !c.busy() { self.custom = None } return }
+        let mut to = None;
+        if self.page == Page::Gallery { match self.gal.close() { Ok(true) => return, Ok(false) => {} Err(y) => to = Some(y) } }
         if let Some(v) = self.view.as_mut().filter(|v| v.backing && matches!(self.page, Page::Game(_))) {
             // The backup window closes first, unless it is copying.
             if !(v.looking && v.saves.is_some()) { v.backing = false; v.looking = false; v.saves = None; }
@@ -1066,6 +1133,8 @@ impl App {
             if self.still_there(p) {
                 if let Page::Game(id) = p { self.open(id) } else { self.page = p }
                 self.shown = self.page;
+                // From a capture back to the place on its game's page.
+                if to.is_some() { self.restore = to }
                 return;
             }
         }
@@ -1113,7 +1182,8 @@ impl App {
     fn events(&mut self) {
         while let Ok(e) = self.rx.try_recv() {
             match e {
-                Ev::Captures(v) => self.gal.came(v),
+                Ev::Captures(s, v) => self.gal.came(s, v),
+                Ev::Custom(t, n) => self.custom_news(t, n),
                 Ev::Preview(p, i) => self.gal.preview(&self.bg.ctx, p, i),
                 Ev::Photo(p, i) => self.gal.photo(&self.bg.ctx, p, i),
                 Ev::Scan(s) => {
@@ -1254,14 +1324,9 @@ impl App {
         let t = x.to_string_lossy().into_owned();
         let add = |v: &mut Vec<String>| if !v.iter().any(|y| norm_path(y) == norm_path(&t)) { v.push(t.clone()) };
         match p {
-            Pick::Cover(id) => {
-                match crate::covers::choose(id, &x) {
-                    Ok(_) => { self.banner.0 = 0; self.want_banner(id) }
-                    Err(e) => self.say(e, BAD),
-                }
-                return;
-            }
+            Pick::Cover(id) => { if self.custom.as_ref().is_some_and(|c| c.id == id) { self.custom_file(x) } return }
             Pick::Source => { self.choose_source(&x); return }
+            Pick::Export(a, n) => { self.export(a, n, &x); return }
             Pick::Dest => self.set.extract_dest = t,
             Pick::GameDir => { add(&mut self.set.game_dirs); self.scan(); }
             Pick::SetupDir => { add(&mut self.set.setup_dirs); self.watch = None; }
@@ -1380,8 +1445,9 @@ impl App {
         if live.is_some() { self.icon(g.id, &g.exe); }
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
         if full {
+            self.strip = r.size();
             resp.context_menu(|ui| {
-                if ui.button("Choose a picture…").clicked() { self.bg.pick(Pick::Cover(g.id), true); ui.close(); }
+                if ui.button("Customize…").clicked() { self.customize(g.id, customize::Side::Wide); ui.close(); }
                 if crate::covers::wide_file(g.id).is_file() && ui.button("Remove this picture").clicked() {
                     crate::covers::remove(g.id);
                     self.banner = (0, None);
@@ -1403,7 +1469,7 @@ impl App {
             let (u, v) = if ra > rb { (rb / ra, 1.0) } else { (1.0, ra / rb) };
             // On the game's own page its picture comes together from dots.
             let age = if full && own.is_some() && motion::is(Part::Pages) { motion::opened(ui.ctx(), box_id.with(t.id())) } else { 9.0 };
-            motion::picture(ui, box_id, r.shrink(0.75), t.id(), Rect::from_center_size(pos2(0.5, 0.5), vec2(u, v)), age, full || motion::is(Part::Banner));
+            motion::picture(ui, box_id, r.shrink(0.75), t.id(), Rect::from_center_size(pos2(0.5, 0.5), vec2(u, v)), age, motion::is(Part::Banner));
             let ink = Color32::from_rgba_unmultiplied(10, 12, 26, 235);
             // Darkens left to right so text stays readable on artwork.
             // It reaches a hair further than the picture, whose soft edge would shine through otherwise.
@@ -1444,6 +1510,7 @@ impl App {
                 if full { hit.folder = folder_button(ui); }
             });
         }
+        if full && customize_button(ui, r) { self.customize(g.id, customize::Side::Icon) }
         if hit.play { self.sweep_from(g, box_id, r, from) }
         hit.open = resp.clicked() && !hit.play;
         hit
@@ -1478,6 +1545,16 @@ impl App {
                     }
                 });
                 ui.label(dim("Sort by"));
+                if self.show == "hidden" {
+                    // Only the stores that have hidden games, and only while those are shown.
+                    let v = hidden_stores(&self.games);
+                    if !v.iter().any(|x| x.0 == self.show_hid) { self.show_hid.clear() }
+                    let label = |s: &str, c: usize| match s { "" => format!("Every platform ({c})"), s => label(s, c) };
+                    ComboBox::from_id_salt("show-hidden").width(150.0).selected_text(v.iter().find(|x| x.0 == self.show_hid).map(|x| label(x.0, x.1)).unwrap_or_default()).show_ui(ui, |ui| {
+                        let age = motion::unfold(ui, "show-hidden-menu");
+                        for (i, (s, c)) in v.iter().enumerate() { motion::cascade(ui, age, i, |ui| ui.selectable_value(&mut self.show_hid, s.to_string(), label(s, *c))); }
+                    });
+                } else { self.show_hid.clear() }
                 ComboBox::from_id_salt("show").width(150.0).selected_text(now).show_ui(ui, |ui| {
                     let age = motion::unfold(ui, "show-menu");
                     for (i, (s, c)) in opts.iter().enumerate() {
@@ -1493,15 +1570,13 @@ impl App {
             });
         });
         let q = norm(&self.search);
-        let mut v: Vec<Game> = self.games.iter().filter(|g| g.installed && (self.show.is_empty() || self.show == "hidden" || crate::library::runs_from(g) == self.show) && if g.hidden && self.show != "hidden" { crate::library::finds_hidden(&q, &g.name) } else { g.hidden == (self.show == "hidden") && (norm(&g.name).contains(&q) || norm(&g.studio).contains(&q)) }).cloned().collect();
+        let mut v: Vec<Game> = self.games.iter().filter(|g| g.installed && (self.show.is_empty() || self.show == "hidden" && (self.show_hid.is_empty() || crate::library::runs_from(g) == self.show_hid) || crate::library::runs_from(g) == self.show) && if g.hidden && self.show != "hidden" { crate::library::finds_hidden(&q, &g.name) } else { g.hidden == (self.show == "hidden") && (norm(&g.name).contains(&q) || norm(&g.studio).contains(&q)) }).cloned().collect();
         match self.sort {
             Sort::Name => {}
             Sort::Recent => v.sort_by_key(|g| -self.last(g)),
             Sort::Played => v.sort_by_key(|g| -self.played(g)),
         }
         ui.add_space(8.0);
-        if self.show == "hidden" {
-        }
         if v.is_empty() {
             ui.add_space(24.0);
             self.robot(ui, 260.0);
@@ -1740,7 +1815,9 @@ impl App {
             let Some(mut v) = self.view.take() else { return };
             // What is left of the window is shared out, so the page always reaches the bottom.
             let gap = ui.spacing().item_spacing.y;
-            let left = page - (ui.cursor().top() - top) - 4.0;
+            // With captures below, the cards end a little earlier, so the first row looks in from the bottom.
+            let caps = self.captures_of(&g);
+            let left = page - (ui.cursor().top() - top) - 4.0 - caps;
             let (w, big) = (ui.available_width(), 104.0);
             let mut go = 0;
             if w > 760.0 {
@@ -1758,6 +1835,7 @@ impl App {
                 self.facts(ui, &g, &mut v, 0.0);
                 self.sessions_card(ui, id, &mut v, 0.0);
             }
+            if caps > 0.0 { self.captures_card(ui) }
             if go == 1 { v.backing = true }
             self.save_box(ui, &g, &mut v);
             self.view = Some(v);
@@ -2015,7 +2093,7 @@ impl App {
             }
             if let Some((u, old)) = up {
                 // Skipping goes straight to the flight back.
-                if fx::level_up(ui.ctx(), again.1, u, old, lv, left) { self.level_up = Some((ui.input(|i| i.time) - fx::BACK as f64, old)) }
+                if fx::level_up(ui.ctx(), again.1, u, t, old, lv, left) { self.level_up = Some((ui.input(|i| i.time) - fx::BACK as f64, old)) }
             }
             let starts: Vec<(i64, i64)> = d.totals.iter().filter_map(|t| t.3.map(|m| (m, t.2))).collect();
             let n: i64 = starts.iter().map(|x| x.1).sum();
@@ -2201,6 +2279,7 @@ impl App {
                 }
             });
             let pic = self.art("extract");
+            let mut keep = None;
             let top = ui.cursor().min;
             card(ui, |ui| {
                 if let Some(t) = pic.filter(|_| ui.available_width() > 760.0) {
@@ -2214,7 +2293,10 @@ impl App {
                         ui.horizontal(|ui| {
                             field(ui, TextEdit::singleline(&mut self.ex.pw).password(!self.ex.show_pw).desired_width(280.0).margin(vec2(10.0, 7.0)));
                             if eye_button(ui, !self.ex.show_pw, if self.ex.show_pw { "Hide the password" } else { "Show the password" }) { self.ex.show_pw = !self.ex.show_pw }
-                            motion::toggle(ui, &mut self.ex.remember, "Remember it").on_hover_text("Stored encrypted; only your Windows account on this PC can read it");
+                            let (mut on, differs, say) = self.ex.kept();
+                            if motion::toggle_says(ui, &mut on, "pw-kept", say).on_hover_text("Stored encrypted; only your Windows account on this PC can read it").changed() { keep = Some(on) }
+                            let k = motion::pop(ui.ctx(), Id::unique("pw-save"), differs);
+                            if k > 0.02 && save_button(ui, k, if self.ex.pw.is_empty() { "Forget the saved password" } else { "Save this password" }) && differs { sound::want(Sound::On); keep = Some(true) }
                         });
                         ui.end_row();
                         ui.label("Put the game in");
@@ -2235,6 +2317,7 @@ impl App {
                     self.start_extract();
                 }
             });
+            if let Some(on) = keep { self.keep_password(on) }
             if run { motion::beam(ui.painter(), Rect::from_min_max(top, pos2(ui.max_rect().right(), ui.min_rect().bottom())), 16.0) }
             if let Some((n, p)) = &self.ex.progress {
                 ui.label(n);
@@ -2392,9 +2475,53 @@ impl App {
         }
     }
 
+    /// Saves the password in the box, or forgets the saved one. It is on disk right away, not only after an extraction.
+    fn keep_password(&mut self, on: bool) {
+        let new = if on { self.ex.pw.clone() } else { String::new() };
+        let Some(p) = (if new.is_empty() { Some(String::new()) } else { protect(&new) }) else { return self.say("Windows could not encrypt the password, so it wasn't saved.", BAD) };
+        let old = std::mem::replace(&mut self.set.extract_pw, p);
+        match self.set.save() {
+            Ok(()) => self.ex.saved = new,
+            // Still "not saved" on the screen, which is then the truth.
+            Err(e) => { self.set.extract_pw = old; self.say(e, BAD) }
+        }
+    }
+    fn ask_monkey(&mut self, what: &'static str) {
+        self.monkey = crate::icons::decode(include_bytes!("../assets/monkey.jpg").to_vec(), 640).map(|p| (self.texture("monkey".into(), ready(&p)), what));
+        sound::want(Sound::Monkey);
+    }
+    /// For choices without taste. Each asks its question once.
+    fn monkey_card(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            ui.label(bold("I am a monkey", 17.0));
+            for (what, text, tip) in [("plain", "Toggles without the green streak", ""), ("bare", "Hide metal outlines", "Around the Play button and the back button")] {
+                let mut on = *self.set.monkey.switch(what);
+                let r = motion::toggle(ui, &mut on, text);
+                if (if tip.is_empty() { r } else { r.on_hover_text(tip) }).changed() {
+                    if on && !self.set.monkey.swore(what) { self.ask_monkey(what) } else { *self.set.monkey.switch(what) = on; self.save_set() }
+                }
+            }
+        });
+        let Some((t, what)) = self.monkey.clone() else { return };
+        let (mut yes, mut no) = (false, false);
+        let m = Modal::new(Id::unique("monkey")).frame(popup()).show(ui.ctx(), |ui| {
+            let s = t.resolution_vec2();
+            let w = 320.0;
+            let (r, _) = ui.allocate_exact_size(vec2(w, w * s.y / s.x), Sense::hover());
+            ui.painter().add(epaint::RectShape::filled(r, 14.0, Color32::WHITE).with_texture(t.id(), Rect::from_min_max(pos2(0., 0.), pos2(1., 1.))));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let b = (w - ui.spacing().item_spacing.x) / 2.0;
+                yes = ui.add_sized([b, 36.0], Button::new("Yes, I am a monkey")).clicked();
+                no = ui.add_sized([b, 36.0], Button::new(RichText::new("No, I have taste").color(Color32::WHITE)).fill(Color32::from_rgb(70, 98, 224)).stroke(Stroke::NONE)).clicked();
+            });
+        });
+        if yes { self.set.monkey.swear(what); self.save_set() }
+        if yes || no || m.should_close() { self.monkey = None }
+    }
+
     fn start_extract(&mut self) {
         let c = Arc::new(AtomicBool::new(false));
-        self.set.extract_pw = if self.ex.remember { protect(&self.ex.pw).unwrap_or_default() } else { String::new() };
         self.save_set();
         self.ex.running = Some(c.clone());
         sound::want(Sound::Unpack);
@@ -2433,30 +2560,42 @@ impl App {
                 }
             });
             card(ui, |ui| {
-                ui.label(bold("Animation", 17.0));
+                ui.label(bold("Animations and UI", 17.0));
                 let mut ch = motion::toggle(ui, &mut self.set.motion, "All animations").changed();
-                let on = self.set.motion;
+                let (on, bare) = (self.set.motion, self.set.monkey.bare);
                 let e = &mut self.set.effects;
                 ch |= ui.add_enabled_ui(on, |ui| motion::toggle(ui, &mut e.lights, "Moving background lights")).inner.changed();
-                let (tall, mouse) = (8.0 * 26.0 + 7.0 * ui.spacing().item_spacing.y + 16.0, e.mouse);
+                let (tall, mouse, metal) = (9.0 * 26.0 + 8.0 * ui.spacing().item_spacing.y + 16.0, e.mouse, e.metal);
+                let reach = &mut e.reach;
                 fold_box(ui, "more-motion", "Advanced", tall, |ui, k| {
                     for (i, (v, t, d)) in [
                         (&mut e.party, "New Year fireworks", "27 December to 7 January"),
                         (&mut e.live, "Flames around the game you're playing", ""),
                         (&mut e.play, "Wave of light after Play", ""),
                         (&mut e.metal, "Liquid metal buttons", ""),
-                        (&mut e.mouse, "Pictures that follow the mouse", "The big game picture, the games in the library and the net behind your level"),
-                        (&mut e.banner, "\"Jump back in\" picture moves with the mouse", "Off: it stands still. Everything else keeps following the mouse."),
+                        (&mut e.mouse, "Pictures that follow the mouse", "The large game pictures, the games in the library and the net behind your level"),
+                        (&mut e.banner, "Large game pictures move with the mouse", "The one under \"Jump back in\" and the one on top of a game's page. Off: they stand still, and everything else keeps following the mouse."),
                         (&mut e.pages, "Pages coming alive when they open", ""),
                         (&mut e.level, "Level-up show", ""),
                     ].into_iter().enumerate() {
                         ui.scope(|ui| {
                             // Each one appears as the box reaches it.
-                            ui.multiply_opacity(fx::smooth(k * 9.5 - i as f32 - 0.3));
-                            if !on || i == 5 && !mouse { ui.disable() }
+                            ui.multiply_opacity(fx::smooth(k * 10.5 - (i + (i > 3) as usize) as f32 - 0.3));
+                            if !on || i == 5 && !mouse || i == 3 && bare { ui.disable() }
                             let r = motion::toggle(ui, v, t);
                             ch |= if d.is_empty() { r } else { r.on_hover_text(d) }.changed();
                         });
+                        if i == 3 { ui.horizontal(|ui| {
+                            ui.multiply_opacity(fx::smooth(k * 10.5 - 4.3));
+                            if !on || !metal || bare { ui.disable() }
+                            ui.set_height(26.0);
+                            ui.add_space(50.0);
+                            ui.label("Reach");
+                            ui.spacing_mut().slider_width = 130.0;
+                            let r = ui.add(Slider::new(&mut *reach, 0.0..=100.0).integer().show_value(false)).on_hover_text("How far the metal comes towards the mouse");
+                            ui.label(dim(format!("{reach:.0} %")));
+                            ch |= r.drag_stopped() || r.changed() && !r.dragged();
+                        }); }
                     }
                 });
                 if ch { self.save_set() }
@@ -2469,6 +2608,8 @@ impl App {
                     ui.spacing_mut().interact_size.y = low;
                     ui.label("Volume");
                     let r = (ui.add(Slider::new(&mut self.set.volume, 0.0..=100.0).integer().show_value(false)) | ui.add(DragValue::new(&mut self.set.volume).range(0.0..=100.0).fixed_decimals(0).suffix(" %"))).on_hover_text("For everything you hear from GameHub. Games keep their own volume.");
+                    // What is playing right now follows along.
+                    if r.changed() { sound::set(self.set.sounds, self.set.volume) }
                     let ch = r.drag_stopped() || r.changed() && !r.dragged();
                     if ch { sound::want(Sound::Click) }
                     ch
@@ -2486,6 +2627,8 @@ impl App {
                 let a = motion::toggle(ui, &mut self.set.fetch_art, "Get missing game pictures from Steam and Microsoft").on_hover_text("Looks a game up by its name, once. Hidden games are left out.").changed();
                 let b = motion::toggle(ui, &mut self.set.draw_art, "Let a free AI service draw what the stores don't have").on_hover_text("Sends only the game's name to pollinations.ai. Hidden games are left out.").changed();
                 if a || b { self.save_set(); self.fill_covers() }
+                ui.label(dim("Your SteamGridDB key, for the search under Customize on a game's page"));
+                self.sgdb_row(ui, 300.0);
             });
             card(ui, |ui| {
                 ui.label(bold("Screenshots and clips", 17.0));
@@ -2573,6 +2716,7 @@ impl App {
                     }
                 });
             });
+            self.monkey_card(ui);
             card(ui, |ui| {
                 ui.label(bold(concat!("GameHub ", env!("CARGO_PKG_VERSION")), 17.0));
                 ui.horizontal(|ui| {
@@ -2757,8 +2901,9 @@ impl eframe::App for App {
         if focus && !self.focused && self.wiz.is_none() {
             self.reload();
             if self.watch.is_some() { self.find_setups() }
-            if self.page == Page::Gallery { self.look_for_captures() }
+            if self.page == Page::Gallery { self.look_for_captures(None) }
             if let Page::Game(id) = self.page {
+                self.captures_again();
                 if self.view.as_ref().is_some_and(|v| v.saves.is_none() && !v.looking && !v.measuring && !v.all && v.add_to.is_none()) {
                     self.load_view(id);
                 }
@@ -2787,7 +2932,9 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             self.say("Still working, so GameHub was minimised instead of closed.", WARN);
         }
-        if let Some(p) = drop.filter(|_| self.ex.running.is_none()) {
+        if self.custom.is_some() {
+            if let Some(p) = drop { self.custom_file(p) }
+        } else if let Some(p) = drop.filter(|_| self.ex.running.is_none()) {
             self.choose_source(&p);
             self.page = Page::Extract;
         }
@@ -2858,9 +3005,12 @@ impl eframe::App for App {
             let sum: i64 = self.week.iter().map(|x| x.1).sum();
             let r = Rect::from_min_size(pos2(full.left() + 16.0, full.bottom() - 132.0), vec2(184.0, 114.0));
             if low + 50.0 < r.top() {
+                let resp = ui.interact(r, Id::unique("week"), if lock { Sense::hover() } else { Sense::click() });
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, !lock, "Last 7 days, opens the calendar"));
+                let h = ctx.animate_bool(resp.id, !lock && (resp.hovered() || resp.has_focus()));
                 let p = ui.painter();
-                p.rect_filled(r, 14.0, PANEL.gamma_multiply(0.8));
-                p.rect_stroke(r, 14.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+                p.rect_filled(r, 14.0, PANEL.gamma_multiply(0.8).lerp_to_gamma(CARD, h));
+                p.rect_stroke(r, 14.0, Stroke::new(1.0, LINE.lerp_to_gamma(ACCENT, h)), StrokeKind::Inside);
                 p.text(r.left_top() + vec2(14.0, 12.0), Align2::LEFT_TOP, "Last 7 days", FontId::proportional(12.5), DIM);
                 p.text(r.right_top() + vec2(-14.0, 11.0), Align2::RIGHT_TOP, if sum > 0 { fmt_dur(sum) } else { "–".into() }, FontId::new(14.0, FontFamily::Name("bold".into())), WARM);
                 let max = self.week.iter().map(|x| x.1).max().unwrap_or(0).max(3600) as f32;
@@ -2871,6 +3021,8 @@ impl eframe::App for App {
                     p.rect_filled(b, 3.0, if *s > 0 { ACCENT } else { LINE });
                     p.text(pos2(x + 8.0, r.bottom() - 21.0), Align2::CENTER_TOP, ["S", "M", "T", "W", "T", "F", "S"][local_time(*d + 43200).wDayOfWeek as usize % 7], FontId::proportional(11.0), DIM);
                 }
+                // The week it shows, with today marked.
+                if !lock && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() { self.wiz = None; self.open_day(App::today(), true) }
             }
         });
         CentralPanel::default().frame(Frame::new().inner_margin(Margin { left: 16, right: 18, top: 8, bottom: 16 })).show(ui, |ui| match self.page {
@@ -2895,7 +3047,9 @@ impl eframe::App for App {
                 }
             }
         });
-        if self.page != Page::Gallery { self.gal.leave() }
+        self.custom_box(ui);
+        if matches!(self.page, Page::Game(_)) { self.gal.rest(ctx.cumulative_pass_nr()) } else if self.page != Page::Gallery { self.gal.leave() }
+        if !matches!(self.page, Page::Settings) { self.monkey = None }
         if self.page != self.shown {
             // Not at the start, when the last page is restored.
             if ctx.cumulative_pass_nr() > 2 { sound::want(if matches!(self.page, Page::Game(_)) { Sound::Open } else { Sound::Page }) }
@@ -2942,6 +3096,28 @@ impl eframe::App for App {
 #[cfg(test)]
 mod paste_tests {
     use super::*;
+    /// The switch tells the truth about what is on disk, whatever is typed.
+    #[test]
+    fn a_changed_password_is_not_saved() {
+        let mut e = Extract { source: String::new(), chosen: false, pw: String::new(), show_pw: false, saved: String::new(), running: None, log: vec![], progress: None, end: None };
+        assert_eq!(e.kept(), (false, false, "Remember it"));
+        e.pw = "a".into();
+        assert_eq!(e.kept(), (false, true, "Password not saved"));
+        e.saved = "a".into();
+        assert_eq!(e.kept(), (true, false, "Password saved"));
+        e.pw = "ab".into();
+        assert_eq!(e.kept().0, false);
+        e.pw.clear();
+        assert_eq!(e.kept(), (false, true, "Password not saved"));
+    }
+    #[test]
+    fn only_stores_with_hidden_games_are_listed() {
+        let g = |s: &str, hidden, installed| Game { source: s.into(), hidden, installed, ..Default::default() };
+        let v = [g("Epic", true, true), g("Steam", false, true), g("EA", true, false), g("Epic", true, true), g("Xbox", true, true)];
+        let names = hidden_stores(&v);
+        assert_eq!(names[0], ("", 3));
+        assert!(names.iter().skip(1).all(|x| x.0 != "Steam" && x.0 != "EA") && names.iter().skip(1).map(|x| x.1).sum::<usize>() == 3, "{names:?}");
+    }
     /// A click on a key, then the new keys. What can't be a key, or is taken, is not accepted; Escape keeps the old one.
     #[test]
     fn keys_for_clips_can_be_changed() {

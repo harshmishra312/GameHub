@@ -8,6 +8,7 @@ mod covers;
 mod db;
 mod extract;
 mod fx;
+mod hours;
 mod icons;
 mod library;
 mod motion;
@@ -62,6 +63,8 @@ fn check(what: &str, name: &str, level: &str) {
         let r = library::scan(&s, &d.games().unwrap_or_default(), &d.extracted());
         println!("{} games, {} folders searched, {} ms", r.games.len(), r.searched, r.ms);
         d.store_scan(&r.games).expect("store");
+        d.store_away(&r.away).expect("store");
+        println!("{} more with hours from a store, {} h", r.away.len(), r.away.iter().map(|g| g.steam_minutes).sum::<i64>() / 60);
         for g in &r.games {
             println!("{:8} {}{:42} {:18} {:28} {}", library::runs_from(g), if g.hidden { "(hidden) " } else { "" }, g.name, version::label(&g.version), g.studio, g.exe);
         }

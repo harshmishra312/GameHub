@@ -3,16 +3,23 @@ use crate::fx::{CYAN, PINK, VIOLET, clock, dice, ease, smooth};
 use crate::sound::Sound;
 use crate::ui::{ACCENT, BG, GOOD, CARD, DIM, HOVER, TEXT, WARM};
 use eframe::egui::*;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 /// What can be switched off on its own in Settings.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Part { Lights, Party, Live, Play, Metal, Mouse, Pages, Level, Banner }
 static ON: AtomicU16 = AtomicU16::new(u16::MAX);
+/// How far the metal reaches, from 0 to 1 as the bits of an f32, whether switches go without their streak, and buttons without the metal.
+static REACH: AtomicU32 = AtomicU32::new(0.35f32.to_bits());
+static PLAIN: AtomicBool = AtomicBool::new(false);
+static BARE: AtomicBool = AtomicBool::new(false);
 pub fn set(s: &crate::config::Settings) {
     let e = &s.effects;
     let bits = [e.lights, e.party, e.live, e.play, e.metal, e.mouse, e.pages, e.level, e.banner].iter().enumerate().map(|(i, b)| (*b as u16) << i).sum::<u16>() | 1 << 15;
-    ON.store(if s.motion { bits } else { 0 }, Ordering::Relaxed)
+    ON.store(if s.motion { bits } else { 0 }, Ordering::Relaxed);
+    REACH.store((e.reach / 100.0).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    PLAIN.store(s.monkey.plain, Ordering::Relaxed);
+    BARE.store(s.monkey.bare, Ordering::Relaxed);
 }
 /// "All animations" in Settings.
 pub fn on() -> bool { ON.load(Ordering::Relaxed) != 0 }
@@ -97,6 +104,9 @@ fn band<const K: usize>(p: &Painter, v: &[(Pos2, Vec2, f32)], r: Option<Rect>, a
 
 /// A rim of liquid metal around a button. Near the mouse it swells and is drawn towards it; then it springs back.
 pub fn metal(ui: &Ui, id: Id, r: Rect, round: f32) {
+    if !BARE.load(Ordering::Relaxed) { metal_by(ui, id, r, round, f32::from_bits(REACH.load(Ordering::Relaxed))) }
+}
+fn metal_by(ui: &Ui, id: Id, r: Rect, round: f32, far: f32) {
     let ctx = ui.ctx();
     let id = id.with("metal");
     let mouse = ctx.input(|i| i.pointer.latest_pos()).filter(|_| is(Part::Metal));
@@ -115,7 +125,7 @@ pub fn metal(ui: &Ui, id: Id, r: Rect, round: f32) {
         let g = (-d.length_sq() / 900.0).exp() * pull;
         // With the mouse on the button the rim swells outwards; it is never pressed in.
         let out = smooth(d.dot(*n) / 6.0);
-        *q += d.normalized() * d.length().min(9.0) * g * out + *n * (4.5 - 2.0 * out) * g;
+        *q += d.normalized() * d.length().min(9.0) * g * out * far + *n * (4.5 - 2.0 * out) * g * far;
         g
     }).collect();
     band(ui.painter(), &v, None, |i| {
@@ -126,7 +136,7 @@ pub fn metal(ui: &Ui, id: Id, r: Rect, round: f32) {
         // A trace of colour where light turns to dark, as on real chrome.
         let hue = (1.5 * f + 0.8).sin();
         let c = steel.lerp_to_gamma(if hue > 0.0 { WARM } else { CYAN }, 0.30 * hue.abs().powi(6));
-        let w = 1.15 * (1.0 + 1.3 * held[i].max(0.0));
+        let w = 1.15 * (1.0 + 1.3 * held[i].max(0.0) * (0.3 + 0.7 * far));
         [(-w - 0.8, Color32::TRANSPARENT), (-w, c), (w, c), (w + 0.8, Color32::TRANSPARENT)]
     });
 }
@@ -336,14 +346,16 @@ pub fn knob(ctx: &Context, p: &Painter, id: Id, q: Rect, on: bool, r: f32, col: 
 }
 fn egui_lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 /// A switch: a ring with a small knob that has air around it. Switched on, the knob draws a streak of light behind it.
-pub fn switch(ctx: &Context, p: &Painter, id: Id, q: Rect, on: bool, col: Color32, hot: bool) {
+pub fn switch(ctx: &Context, p: &Painter, id: Id, q: Rect, on: bool, col: Color32, hot: bool) { switch_as(ctx, p, id, q, on, col, hot, PLAIN.load(Ordering::Relaxed)) }
+#[allow(clippy::too_many_arguments)]
+fn switch_as(ctx: &Context, p: &Painter, id: Id, q: Rect, on: bool, col: Color32, hot: bool, plain: bool) {
     let k = ctx.animate_bool(id.with("fill"), on);
     let ring = DIM.gamma_multiply(if hot { 0.75 } else { 0.45 }).lerp_to_gamma(if hot { col.lerp_to_gamma(Color32::WHITE, 0.3) } else { col }, k);
-    p.rect(q, q.height() / 2.0, BG.lerp_to_gamma(col, 0.14 * k), Stroke::new(1.5, ring), StrokeKind::Inside);
+    p.rect(q, q.height() / 2.0, BG.lerp_to_gamma(col, if plain { 0.0 } else { 0.14 * k }), Stroke::new(1.5, ring), StrokeKind::Inside);
     let streak = p.add(Shape::Noop);
     let x = knob(ctx, p, id, q, on, q.height() / 2.0 - 5.5, TEXT);
     let (a, b) = (q.left() + 7.0, egui_lerp(q.left(), q.right() - q.height(), x) + q.height() / 2.0);
-    if x > 0.02 {
+    if x > 0.02 && !plain {
         // Thin and faint where it began, full at the knob.
         let (c, y) = (col.gamma_multiply((x * 3.0).min(1.0)), q.center().y);
         let mut m = Mesh::default();
@@ -450,36 +462,57 @@ pub fn orb_at(ui: &Ui, c: Pos2, kind: Orb) {
 
 /// A button whose words turn into the next ones: letters both have in front stay, the rest gives way, and the button fits itself.
 pub fn morph(ui: &mut Ui, enabled: bool, key: &str, t: &str) -> Response {
-    let id = ui.scope_id().with(key);
-    let now = time(ui.ctx());
-    let (old, new, at) = ui.data(|d| d.get_temp::<(String, String, f64)>(id)).unwrap_or((t.into(), t.into(), -9.0));
-    let (old, at) = if new != t { (new, now) } else { (old, at) };
-    ui.data_mut(|d| d.insert_temp(id, (old.clone(), t.to_string(), at)));
-    let u = if on() { (now - at) as f32 } else { 9.0 };
-    let font = FontId::proportional(14.5);
-    let pen = ui.painter().clone();
-    let wide = |s: &str| pen.layout_no_wrap(s.into(), font.clone(), TEXT).size().x;
-    let (w, _) = chase(ui.ctx(), id.with("w"), wide(t), 300.0, 28.0);
+    let w = Words::new(ui, ui.scope_id().with(key), t);
     ui.add_enabled_ui(enabled, |ui| {
-        let (r, resp) = ui.allocate_exact_size(vec2(w + 28.0, 32.0), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(vec2(w.wide + 28.0, 32.0), Sense::click());
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, t));
         let v = ui.style().interact(&resp);
         ui.painter().rect(r, 9.0, v.weak_bg_fill, v.bg_stroke, StrokeKind::Inside);
         let p = ui.painter().with_clip_rect(r.shrink2(vec2(6.0, 1.0)).intersect(ui.clip_rect()));
-        let same: String = old.chars().zip(t.chars()).take_while(|(a, b)| a == b).map(|x| x.0).collect();
-        let x = r.left() + 14.0;
-        let put = |s: &str, x: f32, y: f32, a: f32| { p.text(pos2(x, r.center().y + y), Align2::LEFT_CENTER, s, font.clone(), TEXT.gamma_multiply(a)); };
-        let k = ease(u / 0.32);
-        if k >= 1.0 { put(t, x, 0.0, 1.0) } else {
-            again(ui.ctx());
-            let x2 = x + wide(&same);
-            put(&same, x, 0.0, 1.0);
-            put(&old[same.len()..], x2 - 5.0 * k, -7.0 * k, (1.0 - 1.8 * k).max(0.0));
-            put(&t[same.len()..], x2 + 9.0 * (1.0 - k), 0.0, k);
-        }
+        w.paint(&p, pos2(r.left() + 14.0, r.center().y));
         resp
     }).inner
 }
+/// Words that turn into the next ones.
+struct Words { old: String, new: String, u: f32, wide: f32 }
+impl Words {
+    fn font() -> FontId { FontId::proportional(14.5) }
+    fn size(p: &Painter, s: &str) -> f32 { p.layout_no_wrap(s.into(), Self::font(), TEXT).size().x }
+    fn new(ui: &Ui, id: Id, t: &str) -> Words {
+        let now = time(ui.ctx());
+        let (old, new, at) = ui.data(|d| d.get_temp::<(String, String, f64)>(id)).unwrap_or((t.into(), t.into(), -9.0));
+        let (old, at) = if new != t { (new, now) } else { (old, at) };
+        ui.data_mut(|d| d.insert_temp(id, (old.clone(), t.to_string(), at)));
+        let (wide, _) = chase(ui.ctx(), id.with("w"), Self::size(ui.painter(), t), 300.0, 28.0);
+        Words { old, new: t.into(), u: if on() { (now - at) as f32 } else { 9.0 }, wide }
+    }
+    /// `at` is the middle of their left edge.
+    fn paint(&self, p: &Painter, at: Pos2) {
+        let (old, t) = (&self.old, &self.new);
+        let put = |s: &str, x: f32, y: f32, a: f32| { p.text(pos2(x, at.y + y), Align2::LEFT_CENTER, s, Self::font(), TEXT.gamma_multiply(a)); };
+        let k = ease(self.u / 0.32);
+        if k >= 1.0 { return put(t, at.x, 0.0, 1.0) }
+        again(p.ctx());
+        let same: String = old.chars().zip(t.chars()).take_while(|(a, b)| a == b).map(|x| x.0).collect();
+        let x2 = at.x + Self::size(p, &same);
+        put(&same, at.x, 0.0, 1.0);
+        put(&old[same.len()..], x2 - 5.0 * k, -7.0 * k, (1.0 - 1.8 * k).max(0.0));
+        put(&t[same.len()..], x2 + 9.0 * (1.0 - k), 0.0, k);
+    }
+}
+/// An on/off setting whose words change with what is going on.
+pub fn toggle_says(ui: &mut Ui, v: &mut bool, key: &str, t: &str) -> Response {
+    let w = Words::new(ui, ui.scope_id().with(key), t);
+    let (r, mut resp) = ui.allocate_exact_size(vec2(51.0 + w.wide, 26.0), Sense::click());
+    if resp.clicked() { flip(v); resp.mark_changed(); }
+    resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *v, t));
+    let q = Rect::from_min_size(pos2(r.left(), r.center().y - 10.5), vec2(40.0, 21.0));
+    switch(ui.ctx(), ui.painter(), resp.id, q, *v, GOOD, resp.hovered() || resp.has_focus());
+    w.paint(ui.painter(), pos2(q.right() + 10.0, r.center().y));
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+/// How large something is that pops up while it is needed: 0 gone, 1 there, and for a moment a little more.
+pub fn pop(ctx: &Context, id: Id, there: bool) -> f32 { chase(ctx, id, there as u8 as f32, 380.0, 19.0).0.max(0.0) }
 /// A clock whose digits roll to the next one. Gives its width.
 pub fn rolling(p: &Painter, id: Id, at: Pos2, t: &str, size: f32, col: Color32) -> f32 {
     let now = time(p.ctx());
@@ -569,22 +602,35 @@ mod tests {
         }
     }
     /// The rim reaches for the mouse, comes back when it leaves, and then nothing asks for pictures any more.
+    /// As much as the slider says: about as far as the icons lean by default, twice that and more at the end.
     #[test]
-    fn metal_reaches_and_returns_and_rests() {
+    fn metal_reaches_and_returns_and_rests() { for (far, a, b) in [(1.0, 247.0, 256.0), (0.35, 243.0, 246.5), (0.0, 241.0, 243.0)] { metal_moves(far, a, b) } }
+    fn metal_moves(far: f32, a: f32, b: f32) {
         let ctx = Context::default();
         fonts(&ctx);
-        let b = Rect::from_min_size(pos2(200.0, 200.0), vec2(116.0, 40.0));
+        let r = Rect::from_min_size(pos2(200.0, 200.0), vec2(116.0, 40.0));
         let (mut t, mut low) = (0.0, vec![]);
         let mut wait = std::time::Duration::ZERO;
         for i in 0..260 {
             t += 1.0 / 60.0;
             let m = if (20..90).contains(&i) { pos2(258.0, 262.0) } else { pos2(700.0, 500.0) };
-            let (w, s) = step(&ctx, t, Some(m).filter(|_| matches!(i, 0 | 20 | 90)), |ui| metal(ui, Id::unique("b"), b, 20.0));
+            let (w, s) = step(&ctx, t, Some(m).filter(|_| matches!(i, 0 | 20 | 90)), |ui| metal_by(ui, Id::unique("b"), r, 20.0, far));
             wait = w;
             low.push(s.iter().filter_map(|s| if let Shape::Mesh(m) = &s.shape { Some(m.vertices.iter().map(|v| v.pos.y).fold(0.0, f32::max)) } else { None }).fold(0.0, f32::max));
         }
-        assert!(low[10] < 243.0 && low[85] > 247.0 && low[85] < 256.0 && (low[259] - low[10]).abs() < 0.1, "{} {} {}", low[10], low[85], low[259]);
+        assert!(low[10] < 243.0 && low[85] > a && low[85] < b && (low[259] - low[10]).abs() < 0.1, "{} {} {}", low[10], low[85], low[259]);
         assert!(wait > std::time::Duration::from_secs(1), "{wait:?}");
+    }
+    /// With the streak the light is a mesh; without it there is only the outline and the knob.
+    #[test]
+    fn a_plain_switch_has_no_streak() {
+        for plain in [false, true] {
+            let ctx = Context::default();
+            fonts(&ctx);
+            let (_, s) = step(&ctx, 1.0, None, |ui| switch_as(ui.ctx(), ui.painter(), Id::unique("s"), Rect::from_min_size(pos2(9.0, 9.0), vec2(40.0, 21.0)), true, GOOD, false, plain));
+            assert_eq!(s.iter().any(|s| matches!(s.shape, Shape::Mesh(_))), !plain);
+            assert!(s.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.stroke.color == GOOD)), "green outline");
+        }
     }
     #[test]
     fn switches_and_buttons_come_to_rest() {
@@ -598,6 +644,8 @@ mod tests {
             wait = step(&ctx, t, None, |ui| {
                 toggle(ui, &mut v, "A setting");
                 tick(ui, &mut v, false);
+                toggle_says(ui, &mut v, "s", if i > 20 { "Password saved" } else { "Password not saved" });
+                pop(ui.ctx(), Id::unique("p"), i > 20);
                 morph(ui, true, "m", if i > 20 { "Checking…" } else { "Check for updates" });
                 rolling(ui.painter(), Id::unique("c"), pos2(50.0, 300.0), if i > 20 { "1:00:00" } else { "0:59:59" }, 30.0, TEXT);
                 follow(ui.ctx(), Rect::from_min_size(pos2(10.0, if i > 20 { 300.0 } else { 100.0 }), vec2(180.0, 40.0)));

@@ -50,8 +50,10 @@ fn install(zip: &[u8], app: &Path, work: &Path) -> Result<(), String> {
         return Err("The update could not be unpacked, so nothing was changed.".into());
     }
     let (exe, old) = (app.join("GameHub.exe"), app.join("GameHub.old.exe"));
-    if old.exists() {
-        std::fs::remove_file(&old).map_err(|_| "The last update is still settling in. It will be tried again next time.")?;
+    // The version before may still be running from there. Windows won't delete it then, but it can be moved aside.
+    if old.exists() && std::fs::remove_file(&old).is_err() {
+        let aside = (2..100).map(|i| app.join(format!("GameHub.old{i}.exe"))).find(|p| !p.exists());
+        aside.and_then(|p| std::fs::rename(&old, p).ok()).ok_or("The last update is still settling in. Choose Quit completely in Settings, then open GameHub again.")?;
     }
     std::fs::copy(new.join("GameHub.exe"), app.join("GameHub.new.exe")).map_err(e("Could not copy the update"))?;
     for d in ["bin", "art"] {
@@ -72,8 +74,31 @@ fn install(zip: &[u8], app: &Path, work: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Programs set aside by updates. One that still runs stays until a later start.
+pub fn tidy(app: &Path) {
+    for f in std::fs::read_dir(app).into_iter().flatten().flatten() {
+        let n = f.file_name().to_string_lossy().to_lowercase();
+        let Some(i) = n.strip_prefix("gamehub.old").and_then(|n| n.strip_suffix(".exe")) else { continue };
+        if i.chars().all(|c| c.is_ascii_digit()) { let _ = std::fs::remove_file(f.path()); }
+    }
+}
+
+/// Large downloads on a shaky line get three tries.
+fn download(path: &str) -> Result<(u32, Vec<u8>), String> {
+    let get = || crate::steam::http_get("github.com", path, None, 200 << 20);
+    get().or_else(|_| get()).or_else(|_| get())
+}
+
 /// The new version's number when one was installed.
 pub fn run() -> Result<Option<String>, String> {
+    // The check at the start and one asked for by hand take turns; the second only reports what the first put in place.
+    static DONE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if done.is_none() { *done = check()? }
+    Ok(done.clone())
+}
+
+fn check() -> Result<Option<String>, String> {
     // Test copies never update themselves.
     if std::env::var_os("GAMEHUB_DATA").is_some() {
         return Ok(None);
@@ -83,7 +108,7 @@ pub fn run() -> Result<Option<String>, String> {
         return Err(format!("GitHub answered with code {code}."));
     }
     let Some(o) = offer(&serde_json::from_slice(&b).map_err(|e| e.to_string())?, env!("CARGO_PKG_VERSION")) else { return Ok(None) };
-    let (code, z) = crate::steam::http_get("github.com", &o.path, None, 200 << 20)?;
+    let (code, z) = download(&o.path)?;
     if code != 200 || crate::uninstall::sha256(&z) != o.sha {
         return Err("The update did not arrive intact, so nothing was changed.".into());
     }
@@ -144,6 +169,34 @@ mod tests {
         assert_eq!(read("GameHub.exe"), "old");
         install(&std::fs::read(&z).unwrap(), &app, &r.join("work")).unwrap();
         assert_eq!((read("GameHub.exe"), read("GameHub.old.exe"), read("bin/x"), read("data/gamehub.db")), ("new".into(), "old".into(), "new".into(), "mine".into()));
+        std::fs::remove_dir_all(&r).unwrap();
+    }
+    #[test]
+    fn an_old_version_still_running_is_moved_aside() {
+        let r = std::env::temp_dir().join(format!("gh-upd-run-{}", std::process::id()));
+        let (app, pack) = (r.join("app"), r.join("pack"));
+        for d in [&app, &pack] { std::fs::create_dir_all(d).unwrap() }
+        std::fs::write(app.join("GameHub.exe"), "old").unwrap();
+        std::fs::write(app.join("GameHub.older.exe"), "mine").unwrap();
+        std::fs::write(pack.join("GameHub.exe"), "new").unwrap();
+        let z = r.join("p.zip");
+        assert!(Command::new(crate::extract::seven_zip().ok().unwrap()).current_dir(&pack).arg("a").arg(&z).arg(".").output().unwrap().status.success());
+        std::fs::copy(Path::new(&std::env::var("WINDIR").unwrap()).join("System32\\PING.EXE"), app.join("GameHub.old.exe")).unwrap();
+        let mut old = Command::new(app.join("GameHub.old.exe")).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let did = install(&std::fs::read(&z).unwrap(), &app, &r.join("work"));
+        tidy(&app);
+        let kept = app.join("GameHub.old2.exe").exists();
+        old.kill().unwrap();
+        old.wait().unwrap();
+        did.unwrap();
+        assert!(kept);
+        assert_eq!(std::fs::read_to_string(app.join("GameHub.exe")).unwrap(), "new");
+        for _ in 0..20 {
+            tidy(&app);
+            if !app.join("GameHub.old2.exe").exists() { break }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!app.join("GameHub.old2.exe").exists() && app.join("GameHub.older.exe").exists());
         std::fs::remove_dir_all(&r).unwrap();
     }
 }

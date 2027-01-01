@@ -318,27 +318,74 @@ pub fn rank(level: i64) -> &'static str {
         3..=5 => "Side Quester",
         6..=9 => "Night Runner",
         10..=14 => "Neon Drifter",
-        15..=20 => "Boss Hunter",
-        21..=30 => "Raid Leader",
+        15..=19 => "Boss Hunter",
+        20..=29 => "Emerald Raider",
+        30..=39 => "Diamond Warlord",
+        40..=49 => "Epic Champion",
+        50..=59 => "Mythic Conqueror",
+        60..=69 => "Legendary Overlord",
+        70..=79 => "Ascendant Titan",
+        80..=89 => "Immortal Reaper",
+        90..=99 => "Celestial Monarch",
         _ => "Final Boss",
     }
 }
 
-/// The colours of a rank and how many feathers its badge wears on each side.
-fn crest(level: i64) -> (Color32, Color32, usize) {
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Form { Hexagon, Diamond, Shield, Octagon, Burst, Round }
+/// How a rank's badge looks. Plain up to level 19; from 20 on every ten levels have their own, and its colour drifts.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Crest {
+    edge: Color32,
+    spark: Color32,
+    /// Feathers on each side, points of the crown, rays behind it, moons on a ring around it.
+    feathers: usize,
+    crown: usize,
+    rays: usize,
+    moons: usize,
+    form: Form,
+    /// Cut like a stone.
+    gem: bool,
+}
+fn crest(level: i64, t: f32) -> Crest {
+    let plain = |edge, spark, feathers| Crest { edge, spark, feathers, crown: 0, rays: 0, moons: 0, form: Form::Hexagon, gem: false };
+    // The colour wanders `sway` of the circle to each side and is back after about 40 seconds.
+    let high = |hue: f32, sway: f32, pale: f32, form, [feathers, crown, rays, moons]: [usize; 4]| {
+        let h = hue + sway * (t * 0.16).sin();
+        let c = |h: f32, s: f32| Color32::from(ecolor::Hsva::new(h.rem_euclid(1.0), s, 1.0, 1.0));
+        Crest { edge: c(h, pale), spark: c(h + 0.09, pale * 0.55), feathers, crown, rays, moons, form, gem: true }
+    };
     match level {
-        ..=2 => (Color32::from_rgb(122, 136, 200), CYAN, 0),
-        3..=5 => (Color32::from_rgb(72, 206, 190), CYAN, 1),
-        6..=9 => (Color32::from_rgb(98, 150, 255), CYAN, 1),
-        10..=14 => (VIOLET, CYAN, 2),
-        15..=20 => (PINK, VIOLET, 2),
-        21..=30 => (Color32::from_rgb(255, 142, 84), GOLD, 3),
-        _ => (GOLD, Color32::from_rgb(255, 240, 205), 3),
+        ..=2 => plain(Color32::from_rgb(122, 136, 200), CYAN, 0),
+        3..=5 => plain(Color32::from_rgb(72, 206, 190), CYAN, 1),
+        6..=9 => plain(Color32::from_rgb(98, 150, 255), CYAN, 1),
+        10..=14 => plain(VIOLET, CYAN, 2),
+        15..=19 => plain(PINK, VIOLET, 2),
+        20..=29 => high(0.41, 0.06, 0.72, Form::Hexagon, [3, 0, 0, 0]),
+        30..=39 => high(0.53, 0.05, 0.50, Form::Diamond, [0, 0, 8, 0]),
+        40..=49 => high(0.77, 0.06, 0.62, Form::Shield, [3, 3, 0, 0]),
+        50..=59 => high(0.95, 0.07, 0.70, Form::Octagon, [0, 0, 16, 2]),
+        60..=69 => high(0.10, 0.04, 0.74, Form::Shield, [4, 5, 12, 0]),
+        70..=79 => high(0.62, 0.10, 0.66, Form::Burst, [3, 0, 0, 3]),
+        80..=89 => high(0.00, 0.06, 0.80, Form::Burst, [4, 5, 14, 0]),
+        90..=99 => high(0.58, 0.22, 0.42, Form::Round, [0, 3, 24, 4]),
+        // All colours, one after the other.
+        _ => Crest { ..high(t * 0.025, 0.0, 0.66, Form::Round, [4, 5, 20, 3]) },
     }
 }
-fn hexagon(c: Pos2, r: f32) -> Vec<Pos2> {
-    (0..6).map(|i| { let a = (i as f32 * 60.0 - 90.0).to_radians(); c + vec2(a.cos(), a.sin()) * r }).collect()
+/// The corners round the middle, clockwise from the top. 1 is the badge's own size.
+fn corners(f: Form) -> Vec<Vec2> {
+    let round = |n: usize, r: &dyn Fn(usize) -> f32| (0..n).map(|i| Vec2::angled((i as f32 / n as f32 - 0.25) * std::f32::consts::TAU) * r(i)).collect();
+    match f {
+        Form::Hexagon => round(6, &|_| 1.0),
+        Form::Diamond => round(8, &|i| if i % 2 == 0 { 1.16 } else { 0.93 }),
+        Form::Shield => [(0.0, -1.0), (0.45, -0.84), (0.9, -0.8), (0.88, 0.1), (0.58, 0.68), (0.0, 1.12), (-0.58, 0.68), (-0.88, 0.1), (-0.9, -0.8), (-0.45, -0.84)].into_iter().map(|(x, y)| vec2(x, y)).collect(),
+        Form::Octagon => (0..8).map(|i| Vec2::angled((i as f32 / 8.0 - 0.1875) * std::f32::consts::TAU) * 1.02).collect(),
+        Form::Burst => round(16, &|i| if i % 2 == 0 { 1.1 } else { 0.92 }),
+        Form::Round => round(28, &|_| 1.0),
+    }
 }
+fn shape(f: Form, c: Pos2, r: f32) -> Vec<Pos2> { corners(f).into_iter().map(|v| c + v * r).collect() }
 /// Text around a point at any size, without preparing its letters again for every size.
 fn word(p: &Painter, c: Pos2, t: &str, f: FontId, col: Color32, scale: f32) {
     let g = p.layout_no_wrap(t.into(), f, col);
@@ -347,10 +394,20 @@ fn word(p: &Painter, c: Pos2, t: &str, f: FontId, col: Color32, scale: f32) {
     p.add(s);
 }
 /// The badge without its number. `size` 1 is how it sits on the card, `spin` turns the light round its edge.
-fn badge(p: &Painter, c: Pos2, size: f32, level: i64, spin: f32) {
-    let (edge, spark, feathers) = crest(level);
+fn badge(p: &Painter, c: Pos2, size: f32, k: &Crest, spin: f32) {
+    let (edge, spark, tau) = (k.edge, k.spark, std::f32::consts::TAU);
+    let mut m = Mesh::default();
+    for i in 0..k.rays {
+        // Long and short ones, turning slowly behind everything.
+        let (a, long) = (i as f32 / k.rays as f32 * tau + spin * 0.12, if i % 2 == 0 { 62.0 } else { 56.0 });
+        let (w, n) = (0.36 * tau / k.rays as f32, m.vertices.len() as u32);
+        m.colored_vertex(c + Vec2::angled(a) * long * size, spark.gamma_multiply(0.85));
+        for s in [-w, w] { m.colored_vertex(c + Vec2::angled(a + s) * 42.0 * size, edge.gamma_multiply(0.55)); }
+        m.add_triangle(n, n + 1, n + 2);
+    }
+    p.add(std::mem::take(&mut m));
     for side in [-1.0, 1.0] {
-        for i in 0..feathers {
+        for i in 0..k.feathers {
             let f = i as f32;
             let at = |x: f32, y: f32| c + vec2(side * x, y) * size;
             let (y, long) = (20.0 - 15.0 * f, 13.0 + 4.0 * f);
@@ -358,20 +415,46 @@ fn badge(p: &Painter, c: Pos2, size: f32, level: i64, spin: f32) {
             p.add(Shape::convex_polygon(vec![at(50.0, y - 5.0), at(51.0 + long, y - 14.0 - 2.0 * f), at(50.0, y + 6.0)], ink, Stroke::NONE));
         }
     }
-    // Dark in the middle, lit towards the rim.
-    let rim = hexagon(c, 45.0 * size);
-    let mut m = Mesh::default();
-    m.colored_vertex(c, BG);
-    for (i, q) in rim.iter().enumerate() { m.colored_vertex(*q, BG.lerp_to_gamma(edge, if matches!(i, 0 | 1 | 5) { 0.42 } else { 0.2 })); }
-    for i in 0..6u32 { m.add_triangle(0, 1 + i, 1 + (i + 1) % 6); }
+    // Dark in the middle, lit towards the rim. A stone has sides that catch the light in turn.
+    let rim = shape(k.form, c, 45.0 * size);
+    let n = rim.len() as u32;
+    for i in 0..n {
+        let (a, b) = (rim[i as usize], rim[((i + 1) % n) as usize]);
+        let lit = |q: Pos2| if q.y < c.y - 1.0 { 0.42 } else { 0.2 };
+        let cut = if k.gem { 0.16 * (spin * 0.5 - i as f32 / n as f32 * tau).cos() + if i % 2 == 0 { 0.10 } else { -0.04 } } else { 0.0 };
+        let j = m.vertices.len() as u32;
+        m.colored_vertex(c, BG);
+        for q in [a, b] { m.colored_vertex(q, BG.lerp_to_gamma(edge, lit(q) + cut)); }
+        m.add_triangle(j, j + 1, j + 2);
+    }
     p.add(m);
-    p.add(Shape::closed_line(rim, Stroke::new(2.0 * size.sqrt(), edge)));
-    p.add(Shape::closed_line(hexagon(c, 39.0 * size), Stroke::new(1.0, edge.gamma_multiply(0.28))));
-    let ring = hexagon(c, 51.0 * size);
-    for i in 0..6 {
-        // One bright side travels round the badge.
-        let k = 0.5 + 0.5 * (spin - i as f32 * 1.047).cos();
-        p.line_segment([ring[i], ring[(i + 1) % 6]], Stroke::new(1.5 * size.sqrt(), spark.gamma_multiply(0.15 + 0.75 * k * k)));
+    if k.gem {
+        for q in &rim { p.line_segment([c + (*q - c) * 0.74, *q], Stroke::new(size.sqrt(), spark.gamma_multiply(0.35))); }
+    }
+    p.add(Shape::closed_line(rim, Stroke::new(if k.gem { 2.6 } else { 2.0 } * size.sqrt(), edge)));
+    p.add(Shape::closed_line(shape(k.form, c, if k.gem { 33.5 } else { 39.0 } * size), Stroke::new(1.0, edge.gamma_multiply(0.28))));
+    // One bright side travels round the badge.
+    let ring = shape(k.form, c, 51.0 * size);
+    for i in 0..ring.len() {
+        let l = 0.5 + 0.5 * (spin - i as f32 / ring.len() as f32 * tau).cos();
+        p.line_segment([ring[i], ring[(i + 1) % ring.len()]], Stroke::new(1.5 * size.sqrt(), spark.gamma_multiply(0.15 + 0.75 * l * l)));
+    }
+    if k.crown > 0 {
+        let (w, n) = (if k.crown > 3 { 21.0 } else { 15.0 }, k.crown);
+        let at = |x: f32, y: f32| c + vec2(x, y) * size;
+        for i in 0..n {
+            // The middle point is the tallest.
+            let x = -w + 2.0 * w * (i as f32 + 0.5) / n as f32;
+            let (half, up) = (w / n as f32 + 1.5, 61.0 - 7.0 * (x / w).abs());
+            p.add(Shape::convex_polygon(vec![at(x - half, -43.0), at(x * 1.14, -up), at(x + half, -43.0)], GOLD.lerp_to_gamma(spark, 0.35), Stroke::new(1.0, BG)));
+            p.circle_filled(at(x * 1.14, -up), 1.7 * size.sqrt(), Color32::WHITE);
+        }
+        p.add(Shape::convex_polygon(vec![at(-w - 1.0, -45.0), at(w + 1.0, -45.0), at(w - 1.0, -40.0), at(1.0 - w, -40.0)], GOLD, Stroke::new(1.0, BG)));
+    }
+    for i in 0..k.moons {
+        let a = spin * 0.45 + i as f32 / k.moons as f32 * tau;
+        let q = c + Vec2::angled(a) * 57.5 * size;
+        p.circle(q, 3.4 * size.sqrt(), spark, Stroke::new(1.5, BG));
     }
 }
 
@@ -389,7 +472,7 @@ pub fn smooth(x: f32) -> f32 {
 
 /// The celebration over the whole window. `home` is where the badge sits on its card, `u` the seconds since it began.
 /// True when a click or Escape wants to skip it.
-pub fn level_up(ctx: &Context, home: Pos2, u: f32, old: i64, lv: i64, left: i64) -> bool {
+pub fn level_up(ctx: &Context, home: Pos2, u: f32, t: f32, old: i64, lv: i64, left: i64) -> bool {
     if u >= LAND { return false }
     let full = ctx.content_rect();
     // Nothing under it can be clicked meanwhile.
@@ -398,16 +481,18 @@ pub fn level_up(ctx: &Context, home: Pos2, u: f32, old: i64, lv: i64, left: i64)
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Level {lv}")));
         resp.clicked()
     }).inner || ctx.input(|i| i.key_pressed(Key::Escape));
-    celebrate(&ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("level-up-art"))), full, home, u, old, lv, left);
+    celebrate(&ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("level-up-art"))), full, home, u, t, old, lv, left);
     skip && u < BACK
 }
-fn celebrate(p: &Painter, full: Rect, home: Pos2, u: f32, old: i64, lv: i64, left: i64) {
+fn celebrate(p: &Painter, full: Rect, home: Pos2, u: f32, t: f32, old: i64, lv: i64, left: i64) {
     let tau = std::f32::consts::TAU;
     let mid = pos2(full.center().x, full.center().y - 62.0);
     let away = smooth((u - BACK) / (LAND - BACK));
     let k = smooth(u / RISE) * (1.0 - away);
     let o = u - BREAK;
-    let (edge, spark, _) = crest(lv);
+    // `t` is the card's clock, so the badge lands in the colour it has there.
+    let (was, new) = (crest(old, t), crest(lv, t));
+    let (edge, spark) = (new.edge, new.spark);
     let stay = 1.0 - away;
     let spread = (full.width().min(full.height() * 1.5) / 1100.0).clamp(0.7, 1.5);
     p.rect_filled(full, 0.0, Color32::from_rgb(5, 6, 16).gamma_multiply(0.94 * k));
@@ -417,7 +502,7 @@ fn celebrate(p: &Painter, full: Rect, home: Pos2, u: f32, old: i64, lv: i64, lef
     if o < 0.0 {
         // Light is drawn in from all sides, faster and faster.
         let x = ((u - 0.25) / (BREAK - 0.25)).clamp(0.0, 1.0);
-        glow(p, c, 130.0 + 190.0 * x, crest(old).0.gamma_multiply(0.15 + 0.55 * x));
+        glow(p, c, 130.0 + 190.0 * x, was.edge.gamma_multiply(0.15 + 0.55 * x));
         for i in 0..54 {
             let f = (dice(i, 70) + u * (0.9 + 0.7 * dice(i, 71)) * (0.6 + x)).fract();
             let v = Vec2::angled((i as f32 + dice(i, 72)) / 54.0 * tau + 0.5 * f);
@@ -427,7 +512,7 @@ fn celebrate(p: &Painter, full: Rect, home: Pos2, u: f32, old: i64, lv: i64, lef
         p.add(m);
         c += vec2((u * 83.0).sin(), (u * 71.0).cos()) * 5.5 * x * x;
         size *= 1.0 + 0.10 * x * x;
-        badge(p, c, size, old, u * 2.0 + 9.0 * x * x);
+        badge(p, c, size, &was, u * 2.0 + 9.0 * x * x);
         word(p, c - vec2(0.0, 23.0) * size, "LEVEL", FontId::new(26.0, FontFamily::Name("bold".into())), DIM, size * 11.0 / 26.0);
         word(p, c + vec2(0.0, 6.0) * size, &old.to_string(), FontId::new(80.0, FontFamily::Name("head".into())), TEXT, size * 33.0 / 80.0);
         // Cracks open, and light falls out of them.
@@ -489,7 +574,7 @@ fn celebrate(p: &Painter, full: Rect, home: Pos2, u: f32, old: i64, lv: i64, lef
     p.add(std::mem::take(&mut m));
     // The new badge.
     let pop = 0.35 + 0.65 * spring(o);
-    badge(p, c, size * pop, lv, u * 1.2);
+    badge(p, c, size * pop, &new, u * 1.2);
     let s = size * pop;
     word(p, c - vec2(0.0, 23.0) * s, "LEVEL", FontId::new(26.0, FontFamily::Name("bold".into())), DIM, s * 11.0 / 26.0);
     // The number rolls over like a counter.
@@ -514,7 +599,7 @@ fn celebrate(p: &Painter, full: Rect, home: Pos2, u: f32, old: i64, lv: i64, lef
         let q = mid + v * (90.0 + (170.0 + 430.0 * dice(i, 61)) * spread * ease(o / 1.2)) + vec2(0.0, 190.0 * o * o);
         let (turn, big) = (o * (5.0 + 8.0 * dice(i, 62)) + i as f32, 5.0 + 11.0 * dice(i, 63));
         let j = m.vertices.len() as u32;
-        let ink = [crest(old).0, crest(old).1, Color32::WHITE][i as usize % 3].gamma_multiply(life.powf(0.7));
+        let ink = [was.edge, was.spark, Color32::WHITE][i as usize % 3].gamma_multiply(life.powf(0.7));
         for (k, w) in [(0.0, 1.0), (2.0, 0.7), (4.1, 0.85)] { m.colored_vertex(q + Vec2::angled(turn + k) * big * w, ink); }
         m.add_triangle(j, j + 1, j + 2);
     }
@@ -544,7 +629,8 @@ fn celebrate(p: &Painter, full: Rect, home: Pos2, u: f32, old: i64, lv: i64, lef
 /// `up` is how long ago a new level began and the level before it. Says whether the badge was clicked, and where it is.
 pub fn player_card(ui: &mut Ui, secs: i64, streak: i64, t: f32, since: f32, up: Option<(f32, i64)>) -> (bool, Pos2) {
     let (lv, frac, left) = level(secs);
-    let (edge, spark, _) = crest(lv);
+    let k = crest(lv, t);
+    let (edge, spark) = (k.edge, k.spark);
     // Seconds since the badge landed back on the card; below 0 it is still away.
     let down = up.map(|u| u.0 - LAND);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 128.0), Sense::hover());
@@ -556,12 +642,12 @@ pub fn player_card(ui: &mut Ui, secs: i64, streak: i64, t: f32, since: f32, up: 
     p.rect_filled(r, 18.0, PANEL.gamma_multiply(0.92));
     motion::grid(ui, &p, r, resp.id.with("grid"));
     glow(&p, c, 98.0 + 14.0 * hot, edge.gamma_multiply(0.42 + 0.2 * hot));
-    glow(&p, pos2(r.right() - 130.0, r.center().y - 10.0), 130.0, PINK.gamma_multiply(0.16));
-    p.rect_stroke(r, 18.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    glow(&p, pos2(r.right() - 130.0, r.center().y - 10.0), 130.0, if k.gem { edge } else { PINK }.gamma_multiply(0.16));
+    p.rect_stroke(r, 18.0, Stroke::new(1.0, if k.gem { LINE.lerp_to_gamma(edge, 0.45) } else { LINE }), StrokeKind::Inside);
     let mut ink = TEXT;
     match down {
         // Its empty place.
-        Some(d) if d < 0.0 => { p.add(Shape::closed_line(hexagon(c, 45.0), Stroke::new(1.5, edge.gamma_multiply(0.3)))); }
+        Some(d) if d < 0.0 => { p.add(Shape::closed_line(shape(k.form, c, 45.0), Stroke::new(1.5, edge.gamma_multiply(0.3)))); }
         _ => {
             let mut size = 1.0 + 0.05 * hot;
             if let Some(d) = down {
@@ -571,7 +657,7 @@ pub fn player_card(ui: &mut Ui, secs: i64, streak: i64, t: f32, since: f32, up: 
                 p.circle_stroke(c, 50.0 + 420.0 * w, Stroke::new(3.0 * (1.0 - w) + 0.5, spark.gamma_multiply(0.8 * (1.0 - w))));
                 ink = GOLD.lerp_to_gamma(TEXT, smooth(d / 1.0));
             }
-            badge(&p, c, size, lv, t * 0.9);
+            badge(&p, c, size, &k, t * 0.9);
             // Small sparks go round with the light.
             let mut m = Mesh::default();
             for i in 0..3 { dot(&mut m, c + Vec2::angled(t * 0.55 + i as f32 * 2.094) * vec2(66.0, 56.0), 2.6 + 1.2 * (t * 1.7 + i as f32 * 2.0).sin(), spark.gamma_multiply(0.8)); }
@@ -589,8 +675,9 @@ pub fn player_card(ui: &mut Ui, secs: i64, streak: i64, t: f32, since: f32, up: 
     let mut f = bar;
     // After a level-up the bar fills again from the start.
     f.set_width((bar.width() * frac * ease(down.unwrap_or(since) / 0.9)).max(6.0));
-    blend(&p, f, CYAN, PINK, false);
-    glow(&p, f.right_center(), 26.0, PINK.gamma_multiply(0.7));
+    let (from, to) = if k.gem { (edge, spark) } else { (CYAN, PINK) };
+    blend(&p, f, from, to, false);
+    glow(&p, f.right_center(), 26.0, to.gamma_multiply(0.7));
     p.text(pos2(bar.right() + 16.0, bar.center().y), Align2::LEFT_CENTER, format!("{} to level {}", crate::util::fmt_dur(left), lv + 1), FontId::proportional(13.0), DIM);
     (resp.clicked(), c)
 }
@@ -719,6 +806,21 @@ pub fn auto_scroll(ui: &Ui) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_ten_levels_look_different() {
+        let all: Vec<Crest> = (20..=100).step_by(10).map(|l| crest(l, 0.0)).collect();
+        for (i, a) in all.iter().enumerate() {
+            assert!(a.gem);
+            for b in &all[..i] { assert!(a.form != b.form || [a.feathers, a.crown, a.rays, a.moons] != [b.feathers, b.crown, b.rays, b.moons]) }
+        }
+        // One look and one name from 20 to 29, and a colour that moves. Below that it stands still.
+        assert_eq!((crest(20, 5.0), rank(20)), (crest(29, 5.0), rank(29)));
+        assert_ne!(crest(30, 0.0).edge, crest(30, 8.0).edge);
+        for l in 1..20 { assert!(crest(l, 0.0) == crest(l, 8.0) && !crest(l, 0.0).gem && rank(l) != rank(20)) }
+        let names: std::collections::HashSet<&str> = (1..=150).map(rank).collect();
+        assert_eq!(names.len(), 14);
+        for f in [Form::Hexagon, Form::Diamond, Form::Shield, Form::Octagon, Form::Burst, Form::Round] { assert!(corners(f).iter().all(|v| v.length() * 51.0 < 63.0), "{f:?} fits on the card") }
+    }
     /// It has to stay cheap: it is drawn many times a second.
     #[test]
     fn ink_stays_inside_and_moves() {
@@ -809,7 +911,7 @@ mod tests {
         for lv in [2, 6, 10, 15, 21, 31, 120] {
             for i in 0..=48 {
                 let u = i as f32 * 0.1;
-                let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| { level_up(ui.ctx(), pos2(300.0, 120.0), u, lv - 1, lv, 5000); });
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| { level_up(ui.ctx(), pos2(300.0, 120.0), u, 0.0, lv - 1, lv, 5000); });
                 out.textures_delta.clear();
                 let drawn: usize = out.shapes.iter().map(|s| if let Shape::Mesh(m) = &s.shape { m.vertices.iter().for_each(|v| assert!(v.pos.x.is_finite() && v.pos.y.is_finite())); m.vertices.len() } else { 1 }).sum();
                 assert!(if u < LAND { drawn > 50 && drawn < 5000 } else { drawn < 5 }, "{lv} {u} {drawn}");
