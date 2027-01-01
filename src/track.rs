@@ -1,6 +1,7 @@
 //! The small helper that stays by the clock. Windows tells it when another window comes
 //! to the front, so there is no loop watching programs or the disk.
-use crate::db::Db;
+use crate::config::Settings;
+use crate::db::{Db, Game};
 use crate::library::is_helper_exe;
 use crate::util::*;
 use std::cell::RefCell;
@@ -12,6 +13,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 use windows_sys::Win32::UI::Accessibility::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -78,6 +80,22 @@ struct Watch {
     name: String,
 }
 
+/// What the icon by the clock may call a running game; None leaves it out.
+fn shown_name(name: &str, mut all: Vec<Game>, s: &Settings) -> Option<String> {
+    for g in &mut all { g.hidden |= s.hidden_dirs.iter().any(|d| is_inside(&g.key, &norm_path(d))) }
+    if !crate::library::secret_names(&all).contains(&name.to_lowercase()) { return Some(name.into()) }
+    s.show_hidden.then(|| "Hidden game".into())
+}
+
+/// Hidden by its own eye or by the eye of a folder around it. Asked at the moment itself, because
+/// an eye can be closed while the game runs. When in doubt: hidden.
+fn hides(db: &Db, s: &crate::config::Settings, g: &Watch) -> bool {
+    s.hides(&g.dir) || db.games().map_or(true, |v| v.iter().find(|x| x.id == g.id).is_none_or(|x| x.hidden))
+}
+
+/// The process that records the game; it listens to what is written to it.
+struct Clip { child: std::process::Child, always: bool, game: i64 }
+
 struct Tracker {
     db: Db,
     hwnd: HWND,
@@ -85,6 +103,13 @@ struct Tracker {
     active: Vec<Active>,
     pending: Option<(i64, u64)>,
     began: u64,
+    /// The keys for screenshots and clips that Windows gave us.
+    keys: [bool; 3],
+    /// The settings they were asked for with, while a game runs.
+    clips: Option<crate::config::Clips>,
+    clip: Option<Clip>,
+    /// How often it went away on its own since the game began.
+    gave_up: u32,
     tx: Sender<(i64, Vec<(u64, String)>)>,
     rx: Receiver<(i64, Vec<(u64, String)>)>,
 }
@@ -250,7 +275,91 @@ impl Tracker {
         }
         self.tip();
         self.look_after(handle);
+        self.gave_up = 0;
+        self.set_keys();
         nudge();
+    }
+
+    /// The keys belong to GameHub only while a game runs.
+    fn set_keys(&mut self) {
+        let c = crate::config::Settings::load().clips;
+        let on = c.on && !self.active.is_empty();
+        let new = on.then(|| c.clone());
+        if new == self.clips { return }
+        self.clips = new;
+        for (i, k) in [&c.shot, &c.rec, &c.save].into_iter().enumerate() {
+            unsafe {
+                if self.keys[i] { UnregisterHotKey(self.hwnd, i as i32 + 1); }
+                self.keys[i] = on && crate::clip::key(k).is_some_and(|(held, key)| RegisterHotKey(self.hwnd, i as i32 + 1, held | MOD_NOREPEAT, key) != 0);
+            }
+            if on && !self.keys[i] { diary(&format!("PROBLEM: another program already uses {k}")) }
+        }
+        // Always recording works differently now. Or all of it is off: a recording ends too, as no key could end it.
+        if !on || self.clip.as_ref().is_some_and(|x| x.always) { self.end_clip() }
+    }
+
+    /// The window of the game that is in front, or else the largest one of a running game.
+    fn game_window(&self) -> Option<(HWND, usize)> {
+        unsafe extern "system" fn each(w: HWND, l: LPARAM) -> i32 {
+            unsafe { if IsWindowVisible(w) != 0 { (*(l as *mut Vec<HWND>)).push(w) } }
+            1
+        }
+        let mut v: Vec<HWND> = vec![];
+        unsafe { EnumWindows(Some(each), &raw mut v as LPARAM) };
+        let front = unsafe { GetForegroundWindow() };
+        v.into_iter().filter_map(|w| unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(w, &mut pid);
+            let a = self.active.iter().find(|a| a.procs.iter().any(|p| p.pid == pid))?;
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(w, &mut r);
+            let size = (r.right - r.left).max(0) as i64 * (r.bottom - r.top).max(0) as i64;
+            (size >= 320 * 200).then_some((w, a.game, w == front, size))
+        }).max_by_key(|x| (x.2, x.3)).map(|x| (x.0, x.1))
+    }
+
+    fn clip_dir(&self, g: &Watch) -> std::path::PathBuf {
+        let s = crate::config::Settings::load();
+        crate::clip::folder(&s.clips, &g.name, hides(&self.db, &s, g))
+    }
+    fn start_clip(&mut self, how: &str) {
+        let Some((w, g)) = self.game_window() else { return };
+        let g = &self.games[g];
+        let (dir, id) = (self.clip_dir(g), g.id);
+        let Ok(exe) = std::env::current_exe() else { return };
+        let mut c = std::process::Command::new(exe);
+        if how == "shot" { c.arg("--shot").arg((w as isize).to_string()).arg(&dir); } else { c.arg("--clip").arg((w as isize).to_string()).arg(&dir).arg(how).stdin(std::process::Stdio::piped()); }
+        match c.spawn() {
+            Ok(child) if how != "shot" => self.clip = Some(Clip { child, always: how == "keep", game: id }),
+            Ok(_) => {}
+            Err(e) => diary(&format!("PROBLEM: clip: {e}")),
+        }
+    }
+    /// Its input ends, so it finishes what it is writing and goes.
+    fn end_clip(&mut self) { self.clip = None }
+    fn clip_runs(&mut self) -> bool {
+        if self.clip.as_mut().is_some_and(|c| !matches!(c.child.try_wait(), Ok(None))) { if self.clip.take().is_some_and(|c| c.always) { self.gave_up += 1 } }
+        self.clip.is_some()
+    }
+    fn tell_clip(&mut self, what: &str) {
+        use std::io::Write;
+        // The folder goes along each time: the game may have been hidden since the process started.
+        let Some(dir) = self.clip.as_ref().and_then(|c| self.games.iter().find(|g| g.id == c.game)).map(|g| self.clip_dir(g)) else { return };
+        if let Some(i) = self.clip.as_mut().and_then(|c| c.child.stdin.as_mut()) { let _ = writeln!(i, "{what}\t{}", dir.display()); }
+    }
+    fn pressed(&mut self, k: usize) {
+        match k {
+            1 => self.start_clip("shot"),
+            2 => if self.clip_runs() { self.tell_clip("rec") } else { self.start_clip("rec") },
+            3 => if self.clip_runs() { self.tell_clip("save") } else { crate::clip::refuse() },
+            _ => {}
+        }
+    }
+    /// Keeps the last seconds in memory, if the user wants that, as soon as the game has a window.
+    fn keep_clip(&mut self) {
+        if self.clip_runs() || self.gave_up > 3 || self.active.iter().all(|a| a.front_from.is_none()) { return }
+        let c = crate::config::Settings::load().clips;
+        if c.on && c.always { self.start_clip("keep") }
     }
 
     fn look_after(&mut self, handle: HANDLE) {
@@ -295,6 +404,7 @@ impl Tracker {
         let pid = front_pid();
         if pid == 0 { return }
         self.seen(pid);
+        self.keep_clip();
         if self.focus(pid) { diary("a change of window was not announced, the regular look found it") }
     }
 
@@ -390,6 +500,8 @@ impl Tracker {
             nudge();
         }
         if self.active.is_empty() {
+            self.end_clip();
+            self.set_keys();
             for t in [T_WINDOW, T_ALIVE, T_SAVE, T_FRIENDS, T_FRONT] {
                 unsafe { KillTimer(self.hwnd, t) };
             }
@@ -423,7 +535,11 @@ impl Tracker {
 
     fn tip(&self) {
         let t = match self.active.iter().rev().find(|a| a.ended_at.is_none()) {
-            Some(a) => format!("GameHub: playing {}", self.games[a.game].name),
+            // Asked anew each time, because a game can be hidden while it runs. Without an answer it stays unnamed.
+            Some(a) => match self.db.games().ok().and_then(|v| shown_name(&self.games[a.game].name, v, &Settings::load())) {
+                Some(n) => format!("GameHub: playing {n}"),
+                None => "GameHub".into(),
+            },
             None => "GameHub".into(),
         };
         icon(self.hwnd, NIM_MODIFY, &t);
@@ -526,7 +642,8 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                 }
                 _ => {}
             },
-            MSG_RELOAD => { with(|t| t.load_games()); }
+            MSG_RELOAD => { with(|t| { t.load_games(); t.set_keys(); t.tip() }); }
+            WM_HOTKEY => { with(|t| t.pressed(w)); }
             MSG_LAUNCH => { with(|t| t.pending = Some((l as i64, awake_ms()))); }
             MSG_FRIENDS => {
                 with(|t| while let Ok((s, v)) = t.rx.try_recv() {
@@ -674,7 +791,7 @@ pub fn run_tray() -> Result<(), String> {
         let _ = std::fs::write(crate::config::data_dir().join("tray-version.txt"), env!("CARGO_PKG_VERSION"));
         std::thread::spawn(crate::shortcut::refresh);
         let (tx, rx) = channel();
-        let mut t = Tracker { db: Db::open()?, hwnd: h, games: vec![], active: vec![], pending: None, began: awake_ms(), tx, rx };
+        let mut t = Tracker { db: Db::open()?, hwnd: h, games: vec![], active: vec![], pending: None, began: awake_ms(), keys: [false; 3], clips: None, clip: None, gave_up: 0, tx, rx };
         t.load_games();
         crate::steam::match_coplay(&t.db);
         T.with(|x| *x.borrow_mut() = Some(t));
@@ -737,6 +854,34 @@ mod tests {
         assert_eq!(guarded_path(u32::MAX - 3), None);
     }
     #[test]
+    fn the_icon_keeps_hidden_games_to_itself() {
+        let game = |name: &str, key: &str, hidden| Game { name: name.into(), key: key.into(), hidden, installed: true, ..Default::default() };
+        let all = || vec![game("Open Meadow", "d:\\games\\open meadow", false), game("Quiet Cellar", "d:\\games\\quiet cellar", true), game("Far Attic", "e:\\attic\\far attic", false)];
+        let mut s = Settings { hidden_dirs: vec!["E:\\Attic\\".into()], ..Default::default() };
+        let name = |n: &str, s: &Settings| shown_name(n, all(), s);
+        assert_eq!(name("Open Meadow", &s).as_deref(), Some("Open Meadow"));
+        assert_eq!(name("Quiet Cellar", &s).as_deref(), Some("Hidden game"));
+        assert_eq!(name("Far Attic", &s).as_deref(), Some("Hidden game"), "the folder's eye");
+        s.show_hidden = false;
+        assert_eq!(name("Open Meadow", &s).as_deref(), Some("Open Meadow"));
+        assert_eq!((name("Quiet Cellar", &s), name("Far Attic", &s)), (None, None));
+    }
+    #[test]
+    fn captures_know_every_way_to_hide_a_game() {
+        let mut db = Db::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let open = crate::config::Settings::default();
+        let shut = |d: &str| crate::config::Settings { hidden_dirs: vec![d.into()], ..Default::default() };
+        let mut w = Watch { dir: "d:\\games\\secret".into(), id: -1, name: "Secret".into() };
+        assert!(hides(&db, &open, &w), "an unknown game stays unnamed");
+        db.store_scan(&[crate::db::Game { key: w.dir.clone(), name: w.name.clone(), ..Default::default() }]).unwrap();
+        w.id = db.games().unwrap()[0].id;
+        assert!(!hides(&db, &open, &w));
+        assert!(hides(&db, &shut("D:\\Games\\"), &w), "the folder's eye");
+        assert!(!hides(&db, &shut("D:\\Game"), &w), "another folder");
+        db.set_hidden(w.id, true).unwrap();
+        assert!(hides(&db, &open, &w), "its own eye, closed while it runs");
+    }
+    #[test]
     fn notices_a_change_nobody_announced() {
         let front = front_pid();
         if front == 0 { return } // nobody signed in at the screen
@@ -744,7 +889,7 @@ mod tests {
         let t0 = awake_ms();
         let game = |pid, front_from| Active { game: 0, session: 1, t0, procs: vec![Proc { pid, handle: std::ptr::null_mut() }], launch_from: None, launch_ms: None, ended_at: None, front_ms: 0, front_from, away_from: t0, away: vec![] };
         let db = Db::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
-        let mut t = Tracker { db, hwnd: std::ptr::null_mut(), games: vec![], active: vec![game(front, None), game(u32::MAX - 3, Some(t0))], pending: None, began: t0, tx, rx };
+        let mut t = Tracker { db, hwnd: std::ptr::null_mut(), games: vec![], active: vec![game(front, None), game(u32::MAX - 3, Some(t0))], pending: None, began: t0, keys: [false; 3], clips: None, clip: None, gave_up: 0, tx, rx };
         t.look();
         if front_pid() != front { return } // somebody switched windows meanwhile
         assert!(t.active[0].front_from.is_some(), "back in front");
@@ -757,7 +902,7 @@ mod tests {
         let t0 = awake_ms();
         let a = Active { game: 0, session: 1, t0, procs: vec![Proc { pid: 7, handle: std::ptr::null_mut() }], launch_from: None, launch_ms: None, ended_at: None, front_ms: 0, front_from: None, away_from: t0, away: vec![] };
         let db = Db::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
-        let mut t = Tracker { db, hwnd: std::ptr::null_mut(), games: vec![], active: vec![a], pending: None, began: t0, tx, rx };
+        let mut t = Tracker { db, hwnd: std::ptr::null_mut(), games: vec![], active: vec![a], pending: None, began: t0, keys: [false; 3], clips: None, clip: None, gave_up: 0, tx, rx };
         t.focus(7);
         nap();
         t.focus(9); // another program comes to the front

@@ -515,6 +515,7 @@ impl Wizard {
     }
 
     fn finish(&mut self) {
+        crate::sound::want(crate::sound::Sound::Done);
         diary(&format!("uninstall {}: finished, {} removed, {} failed, Recycle Bin {}", self.game.name, self.gone, self.failed, if crate::config::Settings::load().to_recycle { "on" } else { "off" }));
         for (f, i) in self.faces.iter().zip(self.items.iter().flatten()) {
             if f.group == Group::Setup { self.kept.push((f.title.clone(), f.address.clone(), i.bytes)) }

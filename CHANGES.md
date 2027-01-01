@@ -1,3 +1,11 @@
+**New in 0.7**
+- GameHub has sounds: a warm power-up when you press Play, and softer ones for menus, buttons, switches, extracting, finished jobs and a new level. Settings has a switch for them, and one volume for everything you hear from GameHub.
+- The icon by the clock no longer shows a hidden game's name while it runs.
+- Screenshots and clips while you play, if you turn them on under "Screenshots and clips" in Settings. Ctrl + Shift + F8 takes a picture, Ctrl + Shift + F9 starts and stops a recording. With "Always keep the last 30 seconds", Ctrl + Shift + F10 saves what just happened. It works without an NVIDIA card.
+- Gallery: a page with everything you captured, game by game. Signs tell screenshots, clips and recordings apart, with their size and length, and videos play right there. Settings can take Gallery out of the menu.
+- Settings, Animation, Advanced: a switch that keeps the picture under "Jump back in" still, while everything else goes on following the mouse.
+- Sounds made with elevenlabs.io.
+
 **New in 0.6**
 - Hidden games no longer show by name under "Most played" and "Played with". The dashboard and calendar call them "Hidden game", or leave them out if you switch that off in Settings. Their time counts either way.
 - Searching the library for a hidden game's name finds it, from four letters on, and that search isn't remembered.

@@ -1,16 +1,17 @@
 //! Small movements of buttons, switches and lists. Each one plays once and stops, or runs only while something is going on.
 use crate::fx::{CYAN, PINK, VIOLET, clock, dice, ease, smooth};
+use crate::sound::Sound;
 use crate::ui::{ACCENT, BG, GOOD, CARD, DIM, HOVER, TEXT, WARM};
 use eframe::egui::*;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 /// What can be switched off on its own in Settings.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Part { Lights, Party, Live, Play, Metal, Mouse, Pages, Level }
+pub enum Part { Lights, Party, Live, Play, Metal, Mouse, Pages, Level, Banner }
 static ON: AtomicU16 = AtomicU16::new(u16::MAX);
 pub fn set(s: &crate::config::Settings) {
     let e = &s.effects;
-    let bits = [e.lights, e.party, e.live, e.play, e.metal, e.mouse, e.pages, e.level].iter().enumerate().map(|(i, b)| (*b as u16) << i).sum::<u16>() | 1 << 15;
+    let bits = [e.lights, e.party, e.live, e.play, e.metal, e.mouse, e.pages, e.level, e.banner].iter().enumerate().map(|(i, b)| (*b as u16) << i).sum::<u16>() | 1 << 15;
     ON.store(if s.motion { bits } else { 0 }, Ordering::Relaxed)
 }
 /// "All animations" in Settings.
@@ -233,8 +234,9 @@ fn room(r: Rect, c: Pos2, s: Vec2, k: f32) -> f32 {
 /// How far each point of the picture is off and how fast it moves, where the mouse was, and when.
 type Liquid = (Vec<(Vec2, Vec2)>, Option<Pos2>, f64);
 /// A large picture. `age` is how long it is there: first it is a field of dots that grow together.
-/// After that the mouse drags it along like something liquid, and it wobbles back into place.
-pub fn picture(ui: &Ui, id: Id, r: Rect, tex: TextureId, uv: Rect, age: f32) {
+/// After that, if it `moves`, the mouse drags it along like something liquid, and it wobbles back into place.
+pub fn picture(ui: &Ui, id: Id, r: Rect, tex: TextureId, uv: Rect, age: f32, moves: bool) {
+    let moves = moves && is(Part::Mouse);
     let p = ui.painter();
     let whole = |a: f32| epaint::RectShape::filled(r, ROUND, Color32::WHITE.gamma_multiply(a)).with_texture(tex, uv);
     let quad = |m: &mut Mesh, q: Rect, c: Color32| {
@@ -269,10 +271,10 @@ pub fn picture(ui: &Ui, id: Id, r: Rect, tex: TextureId, uv: Rect, age: f32) {
     let q = r.shrink2(vec2(20.0, 0.0));
     let (ctx, now) = (ui.ctx(), time(ui.ctx()));
     let (mut v, was, last) = ctx.data_mut(|d| d.remove_temp::<Liquid>(id)).unwrap_or((vec![], None, now));
-    let mouse = ctx.input(|i| i.pointer.latest_pos()).filter(|_| is(Part::Mouse) && ui.rect_contains_pointer(r));
+    let mouse = ctx.input(|i| i.pointer.latest_pos()).filter(|_| moves && ui.rect_contains_pointer(r));
     let push = match (mouse, was) { (Some(a), Some(b)) => { let d = a - b; d.normalized() * d.length().min(60.0) }, _ => Vec2::ZERO };
     if v.is_empty() && push != Vec2::ZERO { v = vec![(Vec2::ZERO, Vec2::ZERO); (X + 1) * (Y + 1)] }
-    if !is(Part::Mouse) { v.clear() }
+    if !moves { v.clear() }
     if !v.is_empty() {
         let dt = (now - last).clamp(0.0, 0.034) as f32 / 4.0;
         let mut rest = push == Vec2::ZERO;
@@ -352,11 +354,12 @@ pub fn switch(ctx: &Context, p: &Painter, id: Id, q: Rect, on: bool, col: Color3
         p.set(streak, m);
     }
 }
+fn flip(v: &mut bool) { *v = !*v; crate::sound::want(if *v { Sound::On } else { Sound::Off }); }
 /// An on/off setting.
 pub fn toggle(ui: &mut Ui, v: &mut bool, t: &str) -> Response {
     let g = ui.painter().layout_no_wrap(t.into(), FontId::proportional(14.5), TEXT);
     let (r, mut resp) = ui.allocate_exact_size(vec2(51.0 + g.size().x, 26.0), Sense::click());
-    if resp.clicked() { *v = !*v; resp.mark_changed(); }
+    if resp.clicked() { flip(v); resp.mark_changed(); }
     resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *v, t));
     if ui.is_rect_visible(r) {
         let hot = resp.hovered() || resp.has_focus();
@@ -378,7 +381,7 @@ fn tick_line(p: &Painter, c: Pos2, s: f32, k: f32, st: Stroke) {
 /// A box to tick in a list. Its tick is drawn in one stroke; a dash means some of what is inside.
 pub fn tick(ui: &mut Ui, v: &mut bool, some: bool) -> Response {
     let (r, mut resp) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
-    if resp.clicked() { *v = !*v; resp.mark_changed(); }
+    if resp.clicked() { flip(v); resp.mark_changed(); }
     resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *v, ""));
     if ui.is_rect_visible(r) {
         let q = Rect::from_center_size(pos2(r.left() + 9.0, r.center().y), Vec2::splat(18.0));
@@ -615,7 +618,7 @@ mod tests {
             t += 1.0 / 60.0;
             let m = if i < 60 { Some(pos2(300.0 + 5.0 * i as f32, 200.0)) } else if i == 60 { Some(pos2(880.0, 590.0)) } else { None };
             let (w, s) = step(&ctx, t, m, |ui| {
-                picture(ui, Id::unique("pic"), r, TextureId::default(), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), 9.0);
+                picture(ui, Id::unique("pic"), r, TextureId::default(), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), 9.0, true);
                 grid(ui, ui.painter(), r, Id::unique("net"));
             });
             wait = w;
@@ -637,7 +640,7 @@ mod tests {
             let r = Rect::from_min_size(pos2(50.0, 100.0), vec2(w, 214.0));
             for i in 0..45 {
                 let (_, s) = step(&ctx, 1.0 + i as f64, None, |ui| {
-                    picture(ui, Id::unique("dots"), r, TextureId::default(), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), i as f32 * 0.02);
+                    picture(ui, Id::unique("dots"), r, TextureId::default(), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), i as f32 * 0.02, true);
                     crate::fx::stripes(ui.painter(), r, ROUND, 0.0, &[(r.left(), WARM), (r.left() + 19.0, WARM), (r.left() + w * 0.75, Color32::TRANSPARENT)]);
                     crate::fx::shine(ui.painter(), r, ROUND, i as f32 / 44.0, 0.3);
                     crate::fx::ink(ui.painter(), r, ROUND, 100.0, CYAN, i as f32);
@@ -655,10 +658,10 @@ mod tests {
         let r = Rect::from_min_size(pos2(50.0, 100.0), vec2(920.0, 205.0));
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         let mut t = 0.0;
-        let mut show = |m: Pos2, age: f32| { t += 1.0 / 60.0; step(&ctx, t, Some(m), |ui| picture(ui, Id::unique("pic"), r, TextureId::default(), uv, age)).1 };
+        let mut show = |m: Pos2, age: f32, moves: bool| { t += 1.0 / 60.0; step(&ctx, t, Some(m), |ui| picture(ui, Id::unique("pic"), r, TextureId::default(), uv, age, moves)).1 };
         let mut moved = false;
         for i in 0..40 {
-            for s in show(pos2(200.0 + 15.0 * i as f32, 110.0 + 180.0 * (i % 2) as f32), 9.0) { if let Shape::Mesh(m) = &s.shape {
+            for s in show(pos2(200.0 + 15.0 * i as f32, 110.0 + 180.0 * (i % 2) as f32), 9.0, true) { if let Shape::Mesh(m) = &s.shape {
                 moved = true;
                 for k in m.indices.chunks(3) {
                     let [a, b, c] = [0, 1, 2].map(|j| m.vertices[k[j] as usize]);
@@ -668,9 +671,11 @@ mod tests {
             } }
         }
         assert!(moved);
+        // Switched off in the middle of it: still at once, and the mouse no longer moves it.
+        for i in 0..20 { assert!(!show(pos2(200.0 + 20.0 * i as f32, 200.0), 9.0, false).iter().any(|s| matches!(s.shape, Shape::Mesh(_)))) }
         let here = pos2(300.0, 200.0);
-        show(here, 0.1);
-        assert!(!show(here, 9.0).iter().any(|s| matches!(s.shape, Shape::Mesh(_))));
+        show(here, 0.1, true);
+        assert!(!show(here, 9.0, true).iter().any(|s| matches!(s.shape, Shape::Mesh(_))));
     }
     #[test]
     fn the_play_sweep_ends() {

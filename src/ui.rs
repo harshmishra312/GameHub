@@ -8,6 +8,7 @@ use crate::fx;
 use crate::picks::Glyph;
 use crate::saves::{Grade, Hit};
 use crate::setups::{Kind, Setup, Status};
+use crate::sound::{self, Sound};
 use crate::util::*;
 use crate::wizard::{Wizard, WizEv};
 use eframe::egui::*;
@@ -19,6 +20,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 #[path = "calendar.rs"]
 mod calendar;
+#[path = "gallery.rs"]
+mod gallery;
 
 // Midnight blue lit by two lamps: a cool one top right and a warm one bottom left.
 pub const BG: Color32 = Color32::from_rgb(12, 15, 30);
@@ -57,6 +60,10 @@ pub enum Ev {
     SaveDb(Result<usize, String>),
     Update(Result<Option<String>, String>),
     Picked(Pick, PathBuf),
+    /// Every capture there is, a small preview of one, and a screenshot in full.
+    Captures(Vec<gallery::Item>),
+    Preview(PathBuf, Option<Arc<ColorImage>>),
+    Photo(PathBuf, Option<Arc<ColorImage>>),
     Wiz(WizEv),
 }
 
@@ -67,6 +74,7 @@ pub enum Pick {
     GameDir,
     SetupDir,
     BackupDir,
+    ClipDir,
     GameSetup(i64),
     GameSaves(i64),
     Cover(i64),
@@ -109,16 +117,17 @@ enum Page {
     Calendar,
     Extract,
     Setups,
+    Gallery,
     Settings,
     Game(i64),
     Uninstall,
 }
 impl Page {
     fn name(self) -> &'static str {
-        match self { Page::Library => "library", Page::Dashboard => "dashboard", Page::Calendar => "calendar", Page::Extract => "extract", Page::Setups => "setups", Page::Settings => "settings", Page::Game(_) | Page::Uninstall => "game" }
+        match self { Page::Library => "library", Page::Dashboard => "dashboard", Page::Calendar => "calendar", Page::Extract => "extract", Page::Setups => "setups", Page::Gallery => "gallery", Page::Settings => "settings", Page::Game(_) | Page::Uninstall => "game" }
     }
     fn backdrop(self) -> &'static [&'static str] {
-        match self { Page::Library => &["library-bg", "library"], Page::Dashboard => &["dashboard"], Page::Calendar => &["calendar-bg", "dashboard"], Page::Extract => &["extract-bg"], Page::Setups => &["setups-bg"], Page::Settings => &["settings-bg"], _ => &[] }
+        match self { Page::Library => &["library-bg", "library"], Page::Dashboard => &["dashboard"], Page::Calendar => &["calendar-bg", "dashboard"], Page::Extract => &["extract-bg"], Page::Setups => &["setups-bg"], Page::Gallery => &["gallery-bg", "library-bg", "library"], Page::Settings => &["settings-bg"], _ => &[] }
     }
 }
 #[derive(PartialEq, Clone, Copy)]
@@ -199,6 +208,7 @@ struct App {
     picked_setup: Option<PathBuf>,
     deleting: Option<PathBuf>,
     watch: Option<crate::setups::Watch>,
+    gal: gallery::Gallery,
     week: Vec<(i64, i64)>,
     art: HashMap<&'static str, Option<TextureHandle>>,
     scanning: bool,
@@ -322,7 +332,7 @@ impl Early {
         };
         let (s, g, x) = (set.clone(), games.clone(), db.extracted());
         go(Box::new(move |send| send(Ev::Scan(scan(&s, &g, &x)))));
-        let page = [Page::Dashboard, Page::Calendar, Page::Extract, Page::Setups, Page::Settings].into_iter().find(|p| p.name() == place.page).unwrap_or(Page::Library);
+        let page = [Page::Dashboard, Page::Calendar, Page::Extract, Page::Setups, Page::Gallery, Page::Settings].into_iter().find(|p| p.name() == place.page && (*p != Page::Gallery || set.clips.shown())).unwrap_or(Page::Library);
         let mut art = vec![];
         if page == Page::Library { art.push("banner") }
         art.extend(crate::icons::first_art(page.backdrop()));
@@ -472,7 +482,7 @@ pub fn primary(ui: &mut Ui, on: bool, t: &str) -> bool {
     ui.add_enabled(on, Button::new(RichText::new(t).color(Color32::WHITE)).fill(Color32::from_rgb(70, 98, 224)).stroke(Stroke::NONE)).clicked()
 }
 pub fn danger(ui: &mut Ui, on: bool, t: &str) -> bool {
-    ui.add_enabled(on, Button::new(RichText::new(t).color(Color32::WHITE)).fill(Color32::from_rgb(176, 42, 55)).stroke(Stroke::NONE)).clicked()
+    ui.add_enabled(on, Button::new(RichText::new(t).color(Color32::WHITE)).fill(Color32::from_rgb(176, 42, 55)).stroke(Stroke::NONE)).clicked() && { sound::want(Sound::Danger); true }
 }
 /// The look of a window that opens over the page.
 pub fn popup() -> Frame {
@@ -512,7 +522,7 @@ pub fn back_button(ui: &mut Ui, on: bool) -> bool {
     ui.painter().circle(c, 15.0, if hot { HOVER } else { CARD.gamma_multiply(if on { 0.8 } else { 0.3 }) }, Stroke::new(1.0, if hot { ACCENT } else { LINE }));
     ui.painter().add(Shape::line(vec![c + vec2(2.5, -5.5), c + vec2(-3.0, 0.0), c + vec2(2.5, 5.5)], Stroke::new(2.0, if on { TEXT } else { LINE })));
     if on { motion::metal(ui, resp.id, r.shrink(1.0), 15.0) }
-    if on { resp.on_hover_text("Back").on_hover_cursor(CursorIcon::PointingHand).clicked() } else { false }
+    on && resp.on_hover_text("Back").on_hover_cursor(CursorIcon::PointingHand).clicked() && { sound::want(Sound::Back); true }
 }
 /// The play corner of a tile: fills the tile's own rounded corner completely.
 fn corner_play(ui: &mut Ui, tile: Rect, id: Id, near: f32) -> bool {
@@ -682,6 +692,12 @@ fn nav_icon(p: &Painter, c: Pos2, i: usize, col: Color32) {
             for x in [-3.5, 3.5] { p.line_segment([c + vec2(x, -8.5), c + vec2(x, -5.0)], s); }
             p.rect_filled(Rect::from_center_size(c + vec2(2.8, 3.2), vec2(4.0, 4.0)), 1.0, col);
         }
+        6 => {
+            // Two pictures, one behind the other; the front one plays.
+            p.add(Shape::line(vec![c + vec2(-4.0, -7.5), c + vec2(8.0, -7.5), c + vec2(8.0, 2.5)], s));
+            p.rect_stroke(Rect::from_center_size(c + vec2(-2.0, 1.5), vec2(13.0, 11.5)), 2.5, s, StrokeKind::Middle);
+            p.add(Shape::convex_polygon(vec![c + vec2(-4.2, -1.8), c + vec2(1.2, 1.5), c + vec2(-4.2, 4.8)], col, Stroke::NONE));
+        }
         _ => for (y, x) in [(-5.0, 3.0), (5.0, -3.0)] {
             p.line_segment([c + vec2(-8.0, y), c + vec2(8.0, y)], s);
             p.circle(c + vec2(x, y), 3.2, BG, s);
@@ -756,7 +772,7 @@ impl App {
         let pw = unprotect(&set.extract_pw).unwrap_or_default();
         let mut a = App {
             db, games: vec![], secret: Default::default(), stats: HashMap::new(), page: Page::Library, rx, icon_tx, icons: asked.into_iter().map(|i| (i, None)).collect(), tints: HashMap::new(), blended: false, banner: (top, None),
-            search: String::new(), show: place.show.clone(), sort: Sort::from(&place.sort), setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, week: vec![], art: art.into_iter().map(|n| (n, None)).collect(), scanning: true, view: None, dash: None,
+            search: String::new(), show: place.show.clone(), sort: Sort::from(&place.sort), setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, gal: Default::default(), week: vec![], art: art.into_iter().map(|n| (n, None)).collect(), scanning: true, view: None, dash: None,
             ex: Extract { source: String::new(), chosen: false, remember: !pw.is_empty(), pw, show_pw: false, running: None, log: vec![], progress: None, end: None },
             wiz: None, toast: None, swept: None, turn: Arc::default(), waiting: None, needs_steam: HashMap::new(), updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, live: None, refreshed: false, checking: true, ask_update: false, got: None, asked: None, days: place.dash_days.unwrap_or(30), dash_weeks: place.dash_weeks, strip_day: None, cal_week: place.cal_week, cal_day: App::today(), cal_month: { let c = civil(App::today()); (c.0, c.1) }, cal_jump: place.page != "calendar" || place.scroll <= 0.0, cal: HashMap::new(), hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), searches: place.searches.clone(), search_open: false, at: 0.0, restore: Some(place.scroll).filter(|s| *s > 0.0), filling: false, backdrop: (None, None), moved: None, entered: (None, 0.0), since: 9.0, level: place.level, level_up: None, order: vec![], glide: (-9.0, HashMap::new()), place, bg, set,
         };
@@ -768,6 +784,7 @@ impl App {
             "calendar" => a.page = Page::Calendar,
             "extract" => a.page = Page::Extract,
             "setups" => a.page = Page::Setups,
+            "gallery" if a.set.clips.shown() => a.page = Page::Gallery,
             "settings" => a.page = Page::Settings,
             "game" => match a.game(a.place.game).filter(|g| g.installed && !g.hidden).map(|g| g.id) { Some(id) => a.open(id), None => a.restore = None },
             _ => {}
@@ -781,6 +798,9 @@ impl App {
             "cal" => a.page = Page::Calendar,
             "extract" => a.page = Page::Extract,
             "setups" => a.page = Page::Setups,
+            "gallery" => a.page = Page::Gallery,
+            "gallery:shot" => { a.page = Page::Gallery; a.gal.first = Some(gallery::What::Shot) }
+            "gallery:clip" => { a.page = Page::Gallery; a.gal.first = Some(gallery::What::Clip) }
             "search" => a.search_open = true,
             "hidden" => a.show = "hidden".into(),
             "settings" => a.page = Page::Settings,
@@ -843,9 +863,12 @@ impl App {
     }
     fn say(&mut self, t: impl Into<String>, c: Color32) {
         let t = t.into();
+        if c == BAD { sound::want(Sound::Error) }
         diary(&format!("{}: {t}", if c == BAD { "PROBLEM" } else { "message" }));
         self.toast = Some((t, c, self.bg.ctx.input(|i| i.time) + 6.0));
     }
+    /// Good news at the end of a job.
+    fn did(&mut self, t: String) { sound::want(Sound::Done); self.say(t, GOOD) }
     fn save_set(&mut self) {
         if let Err(e) = self.set.save() {
             self.say(e, BAD);
@@ -902,7 +925,7 @@ impl App {
         match self.level {
             Some(old) if old < lv => if self.focused || std::env::var_os("GAMEHUB_MOVE").is_some() {
                 self.level = Some(lv);
-                if motion::is(Part::Level) { self.level_up = Some((t, old)) }
+                if motion::is(Part::Level) { self.level_up = Some((t, old)); sound::want(Sound::Level) }
             },
             None => self.level = Some(lv),
             _ => {}
@@ -1024,10 +1047,12 @@ impl App {
         match p {
             Page::Game(id) => self.game(id).is_some_and(|g| g.installed),
             Page::Uninstall => false,
+            Page::Gallery => self.set.clips.shown() && p != self.page,
             _ => p != self.page,
         }
     }
     fn go_back(&mut self) {
+        if self.page == Page::Gallery && self.gal.close() { return }
         if let Some(v) = self.view.as_mut().filter(|v| v.backing && matches!(self.page, Page::Game(_))) {
             // The backup window closes first, unless it is copying.
             if !(v.looking && v.saves.is_some()) { v.backing = false; v.looking = false; v.saves = None; }
@@ -1088,6 +1113,9 @@ impl App {
     fn events(&mut self) {
         while let Ok(e) = self.rx.try_recv() {
             match e {
+                Ev::Captures(v) => self.gal.came(v),
+                Ev::Preview(p, i) => self.gal.preview(&self.bg.ctx, p, i),
+                Ev::Photo(p, i) => self.gal.photo(&self.bg.ctx, p, i),
                 Ev::Scan(s) => {
                     mark("scan arrived");
                     self.scanning = false;
@@ -1131,7 +1159,7 @@ impl App {
                 Ev::SetupGone(n, r) => {
                     self.deleting = None;
                     match r {
-                        Ok(_) => self.say(format!("{n} is {}.", if self.set.to_recycle { "in the Recycle Bin" } else { "deleted" }), GOOD),
+                        Ok(_) => self.did(format!("{n} is {}.", if self.set.to_recycle { "in the Recycle Bin" } else { "deleted" })),
                         Err(e) => self.say(format!("{n}: {e}"), BAD),
                     }
                     self.find_setups();
@@ -1170,7 +1198,7 @@ impl App {
                         }
                     }
                     match r {
-                        Ok(t) => self.say(t, GOOD),
+                        Ok(t) => self.did(t),
                         Err(t) => self.say(t, BAD),
                     }
                 }
@@ -1191,13 +1219,14 @@ impl App {
                             }
                             self.scan();
                         }
+                        match &r { Ok(_) => sound::want(Sound::Unpacked), Err(Fail::Cancelled) => {} Err(_) => sound::want(Sound::Error) }
                         self.ex.end = Some(r);
                     }
                 },
                 Ev::SaveDb(r) => {
                     self.db_busy = false;
                     match r {
-                        Ok(n) => self.say(format!("Save locations updated: {n} games."), GOOD),
+                        Ok(n) => self.did(format!("Save locations updated: {n} games.")),
                         Err(e) => self.say(e, BAD),
                     }
                 }
@@ -1237,6 +1266,7 @@ impl App {
             Pick::GameDir => { add(&mut self.set.game_dirs); self.scan(); }
             Pick::SetupDir => { add(&mut self.set.setup_dirs); self.watch = None; }
             Pick::BackupDir => self.set.backup_dir = t,
+            Pick::ClipDir => { self.set.clips.dir = t; self.save_set(); crate::track::reload(); return }
             Pick::GameSetup(id) | Pick::GameSaves(id) => {
                 let col = if matches!(p, Pick::GameSetup(_)) { "setup_dir" } else { "save_dir" };
                 if let Err(e) = self.db.set_text(id, col, &t) {
@@ -1313,6 +1343,7 @@ impl App {
     fn play(&mut self, g: &Game) {
         use crate::steam_first as steam;
         if self.waiting == Some(g.id) { return }
+        sound::want(Sound::Play);
         let turn = self.turn.fetch_add(1, Ordering::SeqCst) + 1;
         self.waiting = None;
         if !steam::offered(g) || g.steam_first == steam::NEVER || steam::state() == steam::State::Ready {
@@ -1372,7 +1403,7 @@ impl App {
             let (u, v) = if ra > rb { (rb / ra, 1.0) } else { (1.0, ra / rb) };
             // On the game's own page its picture comes together from dots.
             let age = if full && own.is_some() && motion::is(Part::Pages) { motion::opened(ui.ctx(), box_id.with(t.id())) } else { 9.0 };
-            motion::picture(ui, box_id, r.shrink(0.75), t.id(), Rect::from_center_size(pos2(0.5, 0.5), vec2(u, v)), age);
+            motion::picture(ui, box_id, r.shrink(0.75), t.id(), Rect::from_center_size(pos2(0.5, 0.5), vec2(u, v)), age, full || motion::is(Part::Banner));
             let ink = Color32::from_rgba_unmultiplied(10, 12, 26, 235);
             // Darkens left to right so text stays readable on artwork.
             // It reaches a hair further than the picture, whose soft edge would shine through otherwise.
@@ -1704,7 +1735,7 @@ impl App {
             if hit.folder { let _ = shell_open(&g.install_dir, "", ""); }
             if hit.eye {
                 if in_dirs(&self.set.hidden_dirs, &g.key) { self.say("Hidden together with its folder. The eye beside that folder in Settings shows it again.", WARN) }
-                else { let _ = self.db.set_hidden(id, !g.hidden); self.reload(); }
+                else { let _ = self.db.set_hidden(id, !g.hidden); self.reload(); crate::track::reload(); }
             }
             let Some(mut v) = self.view.take() else { return };
             // What is left of the window is shared out, so the page always reaches the bottom.
@@ -1979,6 +2010,7 @@ impl App {
             let (lv, _, left) = fx::level(ever);
             if again.0 && up.is_none() && motion::is(Part::Level) {
                 self.level_up = Some((ui.input(|i| i.time), (lv - 1).max(1)));
+                sound::want(Sound::Level);
                 ui.ctx().request_repaint();
             }
             if let Some((u, old)) = up {
@@ -2365,6 +2397,7 @@ impl App {
         self.set.extract_pw = if self.ex.remember { protect(&self.ex.pw).unwrap_or_default() } else { String::new() };
         self.save_set();
         self.ex.running = Some(c.clone());
+        sound::want(Sound::Unpack);
         diary(&format!("extract: started {}", self.ex.source));
         self.ex.log.clear();
         self.ex.end = None;
@@ -2405,7 +2438,7 @@ impl App {
                 let on = self.set.motion;
                 let e = &mut self.set.effects;
                 ch |= ui.add_enabled_ui(on, |ui| motion::toggle(ui, &mut e.lights, "Moving background lights")).inner.changed();
-                let tall = 7.0 * 26.0 + 6.0 * ui.spacing().item_spacing.y + 16.0;
+                let (tall, mouse) = (8.0 * 26.0 + 7.0 * ui.spacing().item_spacing.y + 16.0, e.mouse);
                 fold_box(ui, "more-motion", "Advanced", tall, |ui, k| {
                     for (i, (v, t, d)) in [
                         (&mut e.party, "New Year fireworks", "27 December to 7 January"),
@@ -2413,19 +2446,36 @@ impl App {
                         (&mut e.play, "Wave of light after Play", ""),
                         (&mut e.metal, "Liquid metal buttons", ""),
                         (&mut e.mouse, "Pictures that follow the mouse", "The big game picture, the games in the library and the net behind your level"),
+                        (&mut e.banner, "\"Jump back in\" picture moves with the mouse", "Off: it stands still. Everything else keeps following the mouse."),
                         (&mut e.pages, "Pages coming alive when they open", ""),
                         (&mut e.level, "Level-up show", ""),
                     ].into_iter().enumerate() {
                         ui.scope(|ui| {
                             // Each one appears as the box reaches it.
-                            ui.multiply_opacity(fx::smooth(k * 8.5 - i as f32 - 0.3));
-                            if !on { ui.disable() }
+                            ui.multiply_opacity(fx::smooth(k * 9.5 - i as f32 - 0.3));
+                            if !on || i == 5 && !mouse { ui.disable() }
                             let r = motion::toggle(ui, v, t);
                             ch |= if d.is_empty() { r } else { r.on_hover_text(d) }.changed();
                         });
                     }
                 });
                 if ch { self.save_set() }
+            });
+            card(ui, |ui| {
+                ui.label(bold("Sound", 17.0));
+                // As tall as the box with the number, so everything in the row stands in its middle.
+                let low = std::mem::replace(&mut ui.spacing_mut().interact_size.y, 34.0);
+                let mut ch = ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = low;
+                    ui.label("Volume");
+                    let r = (ui.add(Slider::new(&mut self.set.volume, 0.0..=100.0).integer().show_value(false)) | ui.add(DragValue::new(&mut self.set.volume).range(0.0..=100.0).fixed_decimals(0).suffix(" %"))).on_hover_text("For everything you hear from GameHub. Games keep their own volume.");
+                    let ch = r.drag_stopped() || r.changed() && !r.dragged();
+                    if ch { sound::want(Sound::Click) }
+                    ch
+                }).inner;
+                ui.spacing_mut().interact_size.y = low;
+                ch |= motion::toggle(ui, &mut self.set.sounds, "Sounds for buttons, pages and finished jobs").changed();
+                if ch { sound::set(self.set.sounds, self.set.volume); self.save_set() }
             });
             card(ui, |ui| {
                 ui.label(bold("Hidden games", 17.0));
@@ -2436,6 +2486,19 @@ impl App {
                 let a = motion::toggle(ui, &mut self.set.fetch_art, "Get missing game pictures from Steam and Microsoft").on_hover_text("Looks a game up by its name, once. Hidden games are left out.").changed();
                 let b = motion::toggle(ui, &mut self.set.draw_art, "Let a free AI service draw what the stores don't have").on_hover_text("Sends only the game's name to pollinations.ai. Hidden games are left out.").changed();
                 if a || b { self.save_set(); self.fill_covers() }
+            });
+            card(ui, |ui| {
+                ui.label(bold("Screenshots and clips", 17.0));
+                if clip_settings(ui, &mut self.set.clips) { self.save_set(); crate::track::reload() }
+                if self.set.clips.on { ui.horizontal(|ui| {
+                    if ui.button("Choose folder…").clicked() { self.bg.pick(Pick::ClipDir, false) }
+                    let d = crate::clip::base(&self.set.clips);
+                    if ui.button("Open").clicked() {
+                        let _ = std::fs::create_dir_all(&d);
+                        let _ = shell_open(&d.to_string_lossy(), "", "");
+                    }
+                    ui.label(dim(d.to_string_lossy()));
+                }); }
             });
             let mut changed = false;
             let mut rescan = false;
@@ -2468,6 +2531,7 @@ impl App {
             }
             if changed {
                 self.save_set();
+                crate::track::reload();
             }
             if rescan {
                 self.scan();
@@ -2535,6 +2599,59 @@ impl App {
     }
 }
 
+/// The switches, keys and quality of screenshots and clips. True when something changed.
+fn clip_settings(ui: &mut Ui, c: &mut crate::config::Clips) -> bool {
+    let was = c.clone();
+    motion::toggle(ui, &mut c.on, "Turn on screenshots and clips").on_hover_text("Off: no keys are taken, nothing is kept while you play, and Gallery leaves the menu. Your files stay.");
+    if !c.on { ui.data_mut(|d| d.remove::<usize>(Id::unique("clip-key"))); return *c != was }
+    motion::toggle(ui, &mut c.gallery, "Show Gallery in the menu");
+    ui.add_space(4.0);
+    let id = Id::unique("clip-key");
+    let wait = ui.data(|d| d.get_temp::<usize>(id));
+    ui.scope(|ui| {
+        Grid::new("clip-keys").num_columns(2).spacing(vec2(18.0, 8.0)).show(ui, |ui| {
+            for (i, t) in ["Screenshot", "Start and stop recording", "Save the last seconds"].into_iter().enumerate() {
+                ui.label(t);
+                let k = [&c.shot, &c.rec, &c.save][i];
+                if ui.add(Button::new(if wait == Some(i) { "Press the keys…" } else { k }).min_size(vec2(150.0, 0.0))).clicked() {
+                    ui.data_mut(|d| if wait == Some(i) { d.remove::<usize>(id); } else { d.insert_temp(id, i); });
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(i) = wait {
+            let hit = ui.input(|q| q.events.iter().find_map(|e| match e { Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)), _ => None }));
+            if let Some((k, m)) = hit {
+                let t = format!("{}{}{}{}", if m.ctrl { "Ctrl+" } else { "" }, if m.alt { "Alt+" } else { "" }, if m.shift { "Shift+" } else { "" }, k.name());
+                let free = [&c.shot, &c.rec, &c.save].iter().enumerate().all(|(j, x)| j == i || **x != t);
+                if k == Key::Escape || crate::clip::key(&t).is_some() && free {
+                    if k != Key::Escape { *[&mut c.shot, &mut c.rec, &mut c.save][i] = t }
+                    ui.data_mut(|d| d.remove::<usize>(id));
+                }
+            }
+        }
+        // As tall as the lists, so the words stand in their middle.
+        ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(34.0);
+        ui.horizontal(|ui| {
+            motion::toggle(ui, &mut c.always, "Always keep the last").on_hover_text("Runs while you play, in memory only. Needs about 200 MB and can slow games down on a PC without a graphics card.");
+            pick_one(ui, "clip-secs", &mut c.secs, &[15, 20, 30, 60, 120], |v| format!("{v} seconds"));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Quality");
+            pick_one(ui, "clip-size", &mut c.height, &[720, 1080, 1440, 0], |v| if v == 0 { "Like the game".into() } else { format!("{v}p") });
+            pick_one(ui, "clip-fps", &mut c.fps, &[30, 60], |v| format!("{v} FPS"));
+            pick_one(ui, "clip-rate", &mut c.mbit, &[4, 8, 12, 20, 35, 50], |v| format!("{v} Mbit/s"));
+        });
+    });
+    *c != was
+}
+fn pick_one(ui: &mut Ui, id: &str, v: &mut u32, all: &[u32], name: impl Fn(u32) -> String) {
+    ComboBox::from_id_salt(id).width(120.0).selected_text(name(*v)).show_ui(ui, |ui| {
+        let age = motion::unfold(ui, id);
+        for (i, x) in all.iter().enumerate() { motion::cascade(ui, age, i, |ui| ui.selectable_value(v, *x, name(*x))); }
+    });
+}
+
 /// Painting helper for a cropped image with rounded corners.
 /// A box that grows to show what is inside. A click on it, anywhere but on the things inside, opens and closes it.
 fn fold_box(ui: &mut Ui, key: &str, t: &str, inside: f32, f: impl FnOnce(&mut Ui, f32)) {
@@ -2545,7 +2662,7 @@ fn fold_box(ui: &mut Ui, key: &str, t: &str, inside: f32, f: impl FnOnce(&mut Ui
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(460.0), TOP + inside * k), Sense::click());
     // The column of switches never closes it, not even where a switch is grey.
     let free = resp.interact_pointer_pos().is_none_or(|m| m.y < r.top() + TOP || m.x > r.left() + 314.0);
-    if resp.clicked() && free { open = !open; ui.data_mut(|d| d.insert_temp(id, open)); ui.ctx().request_repaint() }
+    if resp.clicked() && free { open = !open; if open { sound::want(Sound::Unfold) } ui.data_mut(|d| d.insert_temp(id, open)); ui.ctx().request_repaint() }
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, open, t));
     let hot = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
     let p = ui.painter();
@@ -2608,6 +2725,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _f: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         motion::set(&self.set);
+        sound::set(self.set.sounds, self.set.volume);
         if let Some(c) = _f.info().cpu_usage { mark(&format!("frame {:.2}", c * 1000.0)); }
         self.events();
         let clock = ctx.input(|i| i.time);
@@ -2631,6 +2749,7 @@ impl eframe::App for App {
         // The mouse's back button, Backspace outside a text box, or the arrow on the page.
         let typing = ctx.egui_wants_keyboard_input();
         let key = ctx.input(|i| i.pointer.button_pressed(PointerButton::Extra1) || i.key_pressed(Key::BrowserBack) || (i.modifiers.alt && i.key_pressed(Key::ArrowLeft)) || (!typing && i.key_pressed(Key::Backspace)));
+        if key && (self.page != Page::Library || !self.hist.is_empty()) { sound::want(Sound::Back) }
         if std::mem::take(&mut self.want_back) || key { self.go_back() }
         self.watch_setups();
         let (focus, close, drop) = ctx.input(|i| (i.focused, i.viewport().close_requested(), i.raw.dropped_files.first().map(|f| f.path().to_path_buf())));
@@ -2638,6 +2757,7 @@ impl eframe::App for App {
         if focus && !self.focused && self.wiz.is_none() {
             self.reload();
             if self.watch.is_some() { self.find_setups() }
+            if self.page == Page::Gallery { self.look_for_captures() }
             if let Page::Game(id) = self.page {
                 if self.view.as_ref().is_some_and(|v| v.saves.is_none() && !v.looking && !v.measuring && !v.all && v.add_to.is_none()) {
                     self.load_view(id);
@@ -2704,7 +2824,8 @@ impl eframe::App for App {
             ui.spacing_mut().item_spacing.y = 6.0;
             let mut low = 0.0;
             let (light, mut lit) = (ui.painter().add(Shape::Noop), None);
-            for (i, p, n) in [(0, Page::Library, "Library"), (1, Page::Dashboard, "Dashboard"), (5, Page::Calendar, "Calendar"), (2, Page::Extract, "Extract & Merge"), (3, Page::Setups, "Game Setups"), (4, Page::Settings, "Settings")] {
+            for (i, p, n) in [(0, Page::Library, "Library"), (1, Page::Dashboard, "Dashboard"), (5, Page::Calendar, "Calendar"), (2, Page::Extract, "Extract & Merge"), (3, Page::Setups, "Game Setups"), (6, Page::Gallery, "Gallery"), (4, Page::Settings, "Settings")] {
+                if p == Page::Gallery && !self.set.clips.shown() { continue }
                 let on = self.page == p || (p == Page::Library && matches!(self.page, Page::Game(_) | Page::Uninstall));
                 // The calendar belongs to the dashboard, so it sits one step in.
                 let sub = p == Page::Calendar;
@@ -2758,6 +2879,7 @@ impl eframe::App for App {
             Page::Calendar => self.calendar(ui),
             Page::Extract => self.extract_page(ui),
             Page::Setups => self.setups_page(ui),
+            Page::Gallery => self.gallery_page(ui),
             Page::Settings => self.settings_page(ui),
             Page::Game(id) => self.game_page(ui, id),
             Page::Uninstall => {
@@ -2773,7 +2895,10 @@ impl eframe::App for App {
                 }
             }
         });
+        if self.page != Page::Gallery { self.gal.leave() }
         if self.page != self.shown {
+            // Not at the start, when the last page is restored.
+            if ctx.cumulative_pass_nr() > 2 { sound::want(if matches!(self.page, Page::Game(_)) { Sound::Open } else { Sound::Page }) }
             if self.shown != Page::Uninstall { self.hist.push(self.shown) }
             if self.hist.len() > 50 { self.hist.remove(0); }
             self.shown = self.page;
@@ -2782,6 +2907,8 @@ impl eframe::App for App {
         }
         self.remember(&ctx, close);
         mark("pass done");
+        let clicked = ctx.output(|o| o.events.iter().any(|e| matches!(e, output::OutputEvent::Clicked(w) | output::OutputEvent::DoubleClicked(w) if w.enabled && w.current_text_value.is_none())));
+        sound::frame(clicked, ctx.input(|i| i.viewport().minimized == Some(true)));
         if let Some(v) = self.updated.clone() {
             let busy = self.ex.running.is_some() || self.wiz.is_some();
             Area::new(Id::unique("update")).anchor(Align2::RIGHT_BOTTOM, [-24.0, -20.0]).order(Order::Foreground).show(&ctx, |ui| {
@@ -2815,6 +2942,36 @@ impl eframe::App for App {
 #[cfg(test)]
 mod paste_tests {
     use super::*;
+    /// A click on a key, then the new keys. What can't be a key, or is taken, is not accepted; Escape keeps the old one.
+    #[test]
+    fn keys_for_clips_can_be_changed() {
+        let ctx = Context::default();
+        let (mut t, mut c) = (0.0, crate::config::Clips { on: true, ..Default::default() });
+        let mut frame = |c: &mut crate::config::Clips, ev: Vec<Event>| {
+            t += 0.05;
+            let i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 500.0))), time: Some(t), events: ev, ..Default::default() };
+            let mut ch = false;
+            ctx.run_ui(i, |ui| ch |= clip_settings(ui, c)).textures_delta.clear();
+            ch
+        };
+        let key = |key, modifiers| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+        let wait = |ctx: &Context| ctx.data(|d| d.get_temp::<usize>(Id::unique("clip-key")));
+        frame(&mut c, vec![]);
+        assert!(!frame(&mut c, key(Key::F5, Modifiers::CTRL)), "nobody asked");
+        ctx.data_mut(|d| d.insert_temp(Id::unique("clip-key"), 1usize));
+        assert!(!frame(&mut c, key(Key::K, Modifiers::NONE)), "a bare letter");
+        assert!(!frame(&mut c, key(Key::F8, Modifiers::CTRL | Modifiers::SHIFT)), "the screenshot's keys");
+        assert_eq!(wait(&ctx), Some(1));
+        assert!(frame(&mut c, key(Key::F5, Modifiers::CTRL | Modifiers::ALT)));
+        assert_eq!((c.rec.as_str(), wait(&ctx)), ("Ctrl+Alt+F5", None));
+        ctx.data_mut(|d| d.insert_temp(Id::unique("clip-key"), 2usize));
+        assert!(!frame(&mut c, key(Key::Escape, Modifiers::NONE)));
+        assert_eq!((c.save.as_str(), wait(&ctx)), ("Ctrl+Shift+F10", None));
+        // Every name egui gives a key that is allowed is one the recorder understands.
+        for k in [Key::F1, Key::F12, Key::A, Key::Num0, Key::Insert, Key::Home, Key::End, Key::PageUp, Key::PageDown] {
+            assert!(crate::clip::key(&format!("Ctrl+{}", k.name())).is_some(), "{}", k.name());
+        }
+    }
     /// Right-click, Paste, then the text Windows hands over; and Ctrl+V in a focused box.
     #[test]
     fn boxes_accept_paste() {

@@ -14,6 +14,7 @@ GameHub looks for a new version on GitHub each time it opens and installs it by 
 `cargo build --release`, then `tools\package.ps1`. To publish: raise the version in `Cargo.toml`, edit `CHANGES.md`, and push a tag such as `v0.3.0`.
 
 ## Third-party parts
+- Sounds made with elevenlabs.io, https://elevenlabs.io
 - 7-Zip (`bin\7z.exe`, `bin\7z.dll`), licence in `bin\7-Zip-License.txt`, https://www.7-zip.org
 - Save locations: Ludusavi Manifest (MIT), https://github.com/mtkennerly/ludusavi-manifest, built from PCGamingWiki data
 - Leftover locations were checked against Bulk Crap Uninstaller (Apache 2.0), https://github.com/Klocman/Bulk-Crap-Uninstaller

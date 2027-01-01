@@ -21,6 +21,10 @@ pub struct Settings {
     /// All movement; off beats everything in `effects`.
     pub motion: bool,
     pub effects: Effects,
+    /// The window's own sounds.
+    pub sounds: bool,
+    /// Percent, for everything GameHub plays; `sound::gain` turns it into a factor.
+    pub volume: f32,
     /// Get missing pictures from the stores.
     pub fetch_art: bool,
     /// Have a free service draw what no store has. Its first name was on by default in 0.6.0.
@@ -32,6 +36,37 @@ pub struct Settings {
     pub show_hidden: bool,
     /// Game and setup folders with a closed eye: everything inside is hidden, also what comes later.
     pub hidden_dirs: Vec<String>,
+    pub clips: Clips,
+}
+
+/// Screenshots and clips while a game runs.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Clips {
+    /// All of it: the keys, keeping the last seconds, and the gallery.
+    pub on: bool,
+    /// Gallery stands in the menu.
+    pub gallery: bool,
+    /// Keys as text, such as "Ctrl+Shift+F9".
+    pub shot: String,
+    pub rec: String,
+    pub save: String,
+    /// Keep the last `secs` seconds in memory all the time.
+    pub always: bool,
+    pub secs: u32,
+    pub mbit: u32,
+    pub fps: u32,
+    /// Lines of the clip; 0 is as large as the game.
+    pub height: u32,
+    /// Empty: Videos\GameHub.
+    pub dir: String,
+}
+impl Default for Clips {
+    fn default() -> Self { Clips { on: false, gallery: true, shot: "Ctrl+Shift+F8".into(), rec: "Ctrl+Shift+F9".into(), save: "Ctrl+Shift+F10".into(), always: false, secs: 30, mbit: 12, fps: 30, height: 1080, dir: String::new() } }
+}
+
+impl Clips {
+    pub fn shown(&self) -> bool { self.on && self.gallery }
 }
 
 /// The movements that can be switched off one by one.
@@ -44,11 +79,13 @@ pub struct Effects {
     pub play: bool,
     pub metal: bool,
     pub mouse: bool,
+    /// The picture on top of the library moves with the mouse; only while `mouse` is on too.
+    pub banner: bool,
     pub pages: bool,
     pub level: bool,
 }
 impl Default for Effects {
-    fn default() -> Self { Effects { lights: true, party: true, live: true, play: true, metal: true, mouse: true, pages: true, level: true } }
+    fn default() -> Self { Effects { lights: true, party: true, live: true, play: true, metal: true, mouse: true, banner: true, pages: true, level: true } }
 }
 
 /// Where the window was left. Kept apart from the settings: it changes often and may be lost.
@@ -96,7 +133,7 @@ impl Default for Settings {
         Settings {
             game_dirs: vec![], setup_dirs: vec![], backup_dir: String::new(), extract_dest: String::new(),
             extract_pw: String::new(), extract_name_from_folder: false, extract_open_done: true,
-            reg_backup: true, to_recycle: true, scan_level: 1, steam_key: String::new(), motion: true, effects: Effects::default(), fetch_art: true, draw_art: false, start_min: true,
+            reg_backup: true, to_recycle: true, scan_level: 1, steam_key: String::new(), motion: true, effects: Effects::default(), sounds: true, volume: 50.0, fetch_art: true, draw_art: false, start_min: true, clips: Clips::default(),
             show_hidden: true, hidden_dirs: vec![],
         }
     }
@@ -117,6 +154,10 @@ fn file() -> PathBuf {
 }
 
 impl Settings {
+    /// Inside a folder whose eye is closed. `path` is normalised.
+    pub fn hides(&self, path: &str) -> bool {
+        self.hidden_dirs.iter().any(|d| crate::util::is_inside(path, &crate::util::norm_path(d)))
+    }
     pub fn load() -> Settings {
         match std::fs::read_to_string(file()) {
             Ok(t) => serde_json::from_str(&t).unwrap_or_else(|_| {
@@ -189,8 +230,11 @@ mod effect_tests {
         let s: Settings = serde_json::from_str(r#"{"motion":false}"#).unwrap();
         assert!(!s.motion && s.effects.party && s.effects.level);
         assert!(s.show_hidden && s.hidden_dirs.is_empty());
+        assert!(s.sounds && s.volume == 50.0);
+        let s = Settings { hidden_dirs: vec!["D:\\Quiet\\".into()], ..s };
+        assert!(s.hides("d:\\quiet\\a game") && !s.hides("d:\\quieter\\a game") && !s.hides("d:\\games\\a game"));
         let mut s: Settings = serde_json::from_str(r#"{"effects":{"metal":false}}"#).unwrap();
-        assert!(s.motion && !s.effects.metal && s.effects.mouse);
+        assert!(s.motion && !s.effects.metal && s.effects.mouse && s.effects.banner);
         s.effects.party = false;
         let s: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert!(!s.effects.party && !s.effects.metal && s.effects.lights);

@@ -2,6 +2,7 @@
 //! GameHub: one small program with two jobs. Without arguments it opens the window;
 //! with --tray it is the tiny helper by the clock. Closing the window ends that process
 //! completely, so nothing heavy stays in memory.
+mod clip;
 mod config;
 mod covers;
 mod db;
@@ -12,9 +13,11 @@ mod library;
 mod motion;
 mod savedb;
 mod picks;
+mod player;
 mod saves;
 mod setups;
 mod shortcut;
+mod sound;
 mod steam;
 mod steam_first;
 mod track;
@@ -34,6 +37,8 @@ fn main() {
             let _ = track::run_tray();
         }
         "--quit" => track::quit_own(),
+        "--shot" => clip::shot(arg(1), arg(2)),
+        "--clip" => clip::run(arg(1), arg(2), arg(3)),
         "--elevated" => uninstall::elevated_main(arg(1), arg(2)),
         "--convert-savedb" => match std::fs::File::open(arg(1)).map_err(|e| e.to_string()).and_then(|f| savedb::convert(std::io::BufReader::new(f), arg(2).as_ref())) {
             Ok(n) => println!("{n} games"),
