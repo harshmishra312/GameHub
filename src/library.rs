@@ -59,6 +59,25 @@ pub fn counts(g: &Game) -> bool {
     !(g.hidden && NOT_GAMES.iter().any(|x| l.contains(x)))
 }
 
+/// Names (lower case) that may not be shown: every installed copy is hidden or, with none installed, any old one is.
+pub fn secret_names(games: &[Game]) -> std::collections::HashSet<String> {
+    // Installed copies, open ones among them, and whether any copy is hidden.
+    let mut m: HashMap<String, (u32, u32, bool)> = HashMap::new();
+    for g in games {
+        let x = m.entry(g.name.to_lowercase()).or_default();
+        x.0 += g.installed as u32;
+        x.1 += (g.installed && !g.hidden) as u32;
+        x.2 |= g.hidden;
+    }
+    m.into_iter().filter(|(_, (all, open, any))| if *all > 0 { *open == 0 } else { *any }).map(|x| x.0).collect()
+}
+/// A search brings up a hidden game only by the start of its name, four letters or more, so it doesn't turn up by chance.
+/// `q` has been through `norm`.
+pub fn finds_hidden(q: &str, name: &str) -> bool {
+    let n = norm(name);
+    !q.is_empty() && (n == q || q.chars().count() >= 4 && n.starts_with(q))
+}
+
 pub fn is_helper_exe(stem: &str) -> bool {
     let s = stem.to_lowercase();
     ["unins", "setup", "install", "crash", "redist", "dxweb", "dotnet", "oalinst", "prereq", "cefprocess", "subprocess", "helper", "7z", "report", "touchup", "cleanup", "activation", "updater", "patcher", "vc_", "vcredist", "quicksfv", "python", "ffmpeg", "bepinex", "notification", "webhelper", "diagnostic", "benchmark"]
@@ -539,6 +558,20 @@ pub fn runs_from(g: &Game) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hidden_names_stay_secret() {
+        let g = |name: &str, installed, hidden| Game { name: name.into(), installed, hidden, ..Default::default() };
+        let s = secret_names(&[
+            g("Open One", true, false), g("Shy One", true, true), g("Gone One", false, true),
+            // Hidden now, with an old copy that never was; and the other way round.
+            g("Twice", false, false), g("TWICE", true, true), g("Back", false, true), g("Back", true, false),
+        ]);
+        let mut s: Vec<_> = s.iter().map(String::as_str).collect();
+        s.sort();
+        assert_eq!(s, ["gone one", "shy one", "twice"]);
+        assert!(finds_hidden("shyo", "Shy One") && finds_hidden("shyone", "Shy One") && finds_hidden("ab", "A.B"));
+        assert!(!finds_hidden("", "Shy One") && !finds_hidden("shy", "Shy One") && !finds_hidden("yone", "Shy One"));
+    }
     #[test]
     fn epic_hours() {
         assert_eq!(epic_id("com.epicgames.launcher://apps/AbC?action=launch&silent=true").unwrap(), "abc");

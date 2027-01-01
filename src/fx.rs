@@ -1,15 +1,16 @@
 //! The decorative side: neon colours, moving light, the level badge and the neon road.
 //! Everything is a handful of lines and small meshes, no video and no shaders.
 use crate::ui::{BG, DIM, LINE, PANEL, TEXT, WARM, bold, glow};
+use crate::motion::{self, Part};
 use eframe::egui::*;
 
 pub const CYAN: Color32 = Color32::from_rgb(64, 224, 255);
 pub const PINK: Color32 = Color32::from_rgb(255, 92, 205);
 pub const VIOLET: Color32 = Color32::from_rgb(158, 116, 255);
 
-/// Seconds for slow movement; stands still when movement is off or the window is not in use.
-pub fn clock(ctx: &Context, on: bool) -> f32 {
-    let id = Id::unique("fx-clock");
+/// Seconds for slow movement; stands still when this movement is off or the window is not in use. Each has its own.
+pub fn clock(ctx: &Context, part: Part) -> f32 {
+    let (id, on) = (Id::unique(("fx-clock", part as u8)), motion::is(part));
     let (now, focus) = ctx.input(|i| (i.time, i.focused));
     let (mut t, last) = ctx.data(|d| d.get_temp::<(f64, f64)>(id)).unwrap_or((0.0, now));
     // GAMEHUB_MOVE: test hook, measures the cost without needing to be in front.
@@ -40,7 +41,7 @@ pub fn count(v: i64, since: f32) -> i64 {
     if since >= 0.8 { v } else { (v as f64 * ease(since / 0.8) as f64) as i64 }
 }
 /// The same number every time for the same input, from 0 to 1.
-fn dice(a: i64, b: i64) -> f32 {
+pub fn dice(a: i64, b: i64) -> f32 {
     let mut h = (a.wrapping_mul(374_761_393) ^ b.wrapping_mul(668_265_263)) as u32;
     h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
     ((h ^ (h >> 16)) & 0xffff) as f32 / 65536.0
@@ -85,14 +86,20 @@ fn trail(m: &mut Mesh, tail: Pos2, head: Pos2, w: f32, col: Color32) {
     m.colored_vertex(head - side, col);
     m.add_triangle(n, n + 1, n + 2);
 }
-/// Fireworks far away and a string of lights along the top. All of it is one mesh, on the same slow clock as the lamps.
+/// Fireworks far away and a string of lights along the top. All of it is one mesh, on a slow clock.
+/// Switched off, the rockets are gone at once; switched on again, only new ones start.
 pub fn party(p: &Painter, r: Rect, t: f32, first_day: bool) {
     let cols = [GOLD, PINK, CYAN, VIOLET];
     let mut m = Mesh::default();
+    let (fire, id) = (motion::is(Part::Party), Id::unique("party-from"));
+    if !fire { p.ctx().data_mut(|d| { d.insert_temp(id, t); }) }
+    let from = p.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(f32::NEG_INFINITY);
     glow(p, pos2(r.center().x, r.top() - 40.0), 380.0, GOLD.gamma_multiply(0.10));
-    for i in 0..if first_day { 6 } else { 4 } {
+    for i in 0..if !fire { 0 } else if first_day { 6 } else { 4 } {
         // Each rocket has its own rhythm, and a new place every time.
-        let x = t / (5.5 + 0.7 * i as f32) + 0.27 * i as f32 + 0.45;
+        let (every, early) = (5.5 + 0.7 * i as f32, 0.27 * i as f32 + 0.45);
+        let x = t / every + early;
+        if (x.floor() - early) * every < from { continue }
         let (n, u) = (x.floor() as i64 * 16 + i, x.fract());
         let c = if i == 0 && r.height() > 640.0 {
             pos2(r.left() + 50.0 + 100.0 * dice(n, 1), r.top() + 440.0 + (r.height() - 650.0) * dice(n, 2))
@@ -207,31 +214,36 @@ pub fn ink(p: &Painter, r: Rect, round: f32, reach: f32, col: Color32, t: f32) {
     let deep = Color32::from_rgb((col.r() as f32 * 0.75) as u8, (col.g() as f32 * 0.6) as u8, col.b().max(120));
     let (c, half) = (r.center(), r.size() / 2.0);
     let mut m = Mesh::default();
+    let mut past = Vec::with_capacity(xs.len() * ys.len());
     for y in &ys {
         for x in &xs {
             // Distance to the rounded edge, inwards.
             let q = vec2((x - c.x).abs() - half.x + round, (y - c.y).abs() - half.y + round);
             let d = round - vec2(q.x.max(0.0), q.y.max(0.0)).length() - q.x.max(q.y).min(0.0);
+            // What lies past a round corner moves back onto it, so the colour ends on the curve and not in steps.
+            past.push(d < 0.0);
+            let (x, y, d) = if d < 0.0 { let e = q * (round / q.length()); (c.x + (half.x - round + e.x) * (x - c.x).signum(), c.y + (half.y - round + e.y) * (y - c.y).signum(), 0.0) } else { (*x, *y, d) };
             let mut out = Color32::TRANSPARENT;
-            if d > -0.5 && d < reach {
+            if d < reach {
                 let (u, v) = (x * 0.013, y * 0.013);
                 // Bending the space the noise lives in is what makes it curl.
                 let (a, b) = (noise(u, v, t * 0.17), noise(u + 7.3, v + 2.1, t * 0.17));
                 let n = 0.65 * noise(u * 1.5 + 2.6 * a, v * 1.5 + 2.6 * b - t * 0.07, t * 0.22) + 0.35 * noise(u * 3.7 + 3.0 * b, v * 3.7 + 3.0 * a, t * 0.31);
-                let k = d.max(0.0) / reach;
+                let k = d / reach;
                 let s = ((n * 1.55 - 0.32 - k) / 0.55).clamp(0.0, 1.0);
                 let s = s * s * (3.0 - 2.0 * s) * (1.0 - k);
                 let hue = if a < 0.5 { col.lerp_to_gamma(deep, 1.0 - 2.0 * a) } else { col.lerp_to_gamma(light, 2.0 * a - 1.0) };
                 out = hue.gamma_multiply(0.88 * s);
             }
-            m.colored_vertex(pos2(*x, *y), out);
+            m.colored_vertex(pos2(x, y), out);
         }
     }
     let w = xs.len() as u32;
     for j in 0..ys.len() as u32 - 1 {
         for i in 0..w - 1 {
             let a = j * w + i;
-            if [a, a + 1, a + w, a + w + 1].iter().all(|k| m.vertices[*k as usize].color == Color32::TRANSPARENT) { continue }
+            let all = [a, a + 1, a + w, a + w + 1];
+            if all.iter().all(|k| m.vertices[*k as usize].color == Color32::TRANSPARENT) || all.iter().all(|k| past[*k as usize]) { continue }
             m.add_triangle(a, a + 1, a + w + 1);
             m.add_triangle(a, a + w + 1, a + w);
         }
@@ -542,6 +554,7 @@ pub fn player_card(ui: &mut Ui, secs: i64, streak: i64, t: f32, since: f32, up: 
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Level {lv}")));
     let hot = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
     p.rect_filled(r, 18.0, PANEL.gamma_multiply(0.92));
+    motion::grid(ui, &p, r, resp.id.with("grid"));
     glow(&p, c, 98.0 + 14.0 * hot, edge.gamma_multiply(0.42 + 0.2 * hot));
     glow(&p, pos2(r.right() - 130.0, r.center().y - 10.0), 130.0, PINK.gamma_multiply(0.16));
     p.rect_stroke(r, 18.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
@@ -583,19 +596,45 @@ pub fn player_card(ui: &mut Ui, secs: i64, streak: i64, t: f32, since: f32, up: 
 }
 
 /// A band of light that crosses once while `k` goes from 0 to 1.
-pub fn shine(p: &Painter, r: Rect, k: f32, a: f32) {
+pub fn shine(p: &Painter, r: Rect, round: f32, k: f32, a: f32) {
     if k <= 0.0 || k >= 1.0 { return }
     let (w, lean) = (0.16 * r.width() + 22.0, r.height() * 0.35);
     let x = r.left() - w - lean + (r.width() + 2.0 * (w + lean)) * smooth(k);
+    let c = |f: f32| Color32::WHITE.gamma_multiply(a * f);
+    stripes(p, r, round, lean, &[(x - w, c(0.0)), (x - 0.4 * w, c(0.4)), (x, c(1.0)), (x + 0.4 * w, c(0.4)), (x + w, c(0.0))]);
+}
+/// Colours from left to right that end exactly on the rounded outline of a box. `lean` slants them.
+/// Left of the first stop and right of the last one nothing is drawn.
+pub fn stripes(p: &Painter, r: Rect, round: f32, lean: f32, stops: &[(f32, Color32)]) {
+    const ARC: usize = 8;
+    const MID: usize = 10;
+    let q = round.min(r.width() * 0.5).min(r.height() * 0.5);
+    let arc = |i: usize| q * (1.0 - (i as f32 / ARC as f32 * std::f32::consts::FRAC_PI_2).cos());
+    let (top, low) = (r.top() + q, r.bottom() - q);
+    let rows = (0..ARC).map(|i| r.top() + arc(i)).chain((0..=MID).map(|i| top + (low - top) * i as f32 / MID as f32)).chain((0..ARC).rev().map(|i| r.bottom() - arc(i)));
+    let at = |x: f32| {
+        let j = stops.iter().position(|s| s.0 >= x).unwrap_or(stops.len() - 1).max(1);
+        let (a, b) = (stops[j - 1], stops[j]);
+        a.1.lerp_to_gamma(b.1, ((x - a.0) / (b.0 - a.0)).clamp(0.0, 1.0))
+    };
     let mut m = Mesh::default();
-    for (dx, c) in [(-w, Color32::TRANSPARENT), (0.0, Color32::WHITE.gamma_multiply(a)), (w, Color32::TRANSPARENT)] {
-        m.colored_vertex(pos2(x + dx + lean, r.top()), c);
-        m.colored_vertex(pos2(x + dx - lean, r.bottom()), c);
+    let (n, mut count) = (stops.len() as u32, 0);
+    for y in rows {
+        // How far the corner cuts into this row.
+        let d = (top - y).max(y - low).clamp(0.0, q);
+        let cut = q - (q * q - d * d).max(0.0).sqrt();
+        let slant = lean * (1.0 - 2.0 * (y - r.top()) / r.height());
+        for s in stops {
+            let x = (s.0 + slant).clamp(r.left() + cut, r.right() - cut);
+            m.colored_vertex(pos2(x, y), at(x - slant));
+        }
+        count += 1;
     }
-    for i in [0u32, 2] {
-        m.add_triangle(i, i + 1, i + 2);
-        m.add_triangle(i + 1, i + 2, i + 3);
-    }
+    for y in 0..count - 1 { for x in 0..n - 1 {
+        let i = y * n + x;
+        m.add_triangle(i, i + 1, i + n);
+        m.add_triangle(i + 1, i + n, i + n + 1);
+    } }
     p.add(m);
 }
 
@@ -709,7 +748,7 @@ mod tests {
                     active = auto_scroll(ui);
                     ui.allocate_space(vec2(300.0, 9000.0));
                 });
-                off = o.state.offset().y;
+                off = o.state.clamped_offset().y;
             });
             out.textures_delta.clear();
             (off, active)

@@ -1,9 +1,16 @@
 **New in 0.6**
+- Hidden games no longer show by name under "Most played" and "Played with". The dashboard and calendar call them "Hidden game", or leave them out if you switch that off in Settings. Their time counts either way.
+- Searching the library for a hidden game's name finds it, from four letters on, and that search isn't remembered.
+- Settings: every game and setup folder has an eye. Close it and everything inside is hidden, also what you add later.
+- Settings has an Animation part: one switch for everything, one for the background lights, and the heavier effects one by one under "Advanced", a box that grows when you click it.
+- Switches have a new look: smaller, with air around the knob and a streak of light behind it when they are on.
+- Turning animations off clears the New Year fireworks at once.
+- The big game picture moves like liquid when the mouse goes over it, and on a game's own page it comes together from dots. The net behind your level bends towards the mouse.
 - Click Play and a wave of light runs out from the button across the game. While GameHub waits for Steam, a light circles that game.
 - The big Play button and the back arrow have a rim of liquid metal that reaches for the mouse when it comes close.
 - Switches in Settings stretch while they move and squash at the end, ticks are drawn in one stroke, and the eye button blinks.
 - Smaller things: the light in the menu slides to the page you pick, the clock of a running game rolls its digits, menus open row by row, the search box widens while you use it, and finished jobs close their ring and get a tick.
-- Pages come alive when they open: icons pop in, numbers count up, and bars and calendar blocks grow into place. It takes a second and then everything is still. "Moving lights and animations" in Settings turns it off.
+- Pages come alive when they open: icons pop in, numbers count up, and bars and calendar blocks grow into place. It takes a second and then everything is still.
 - A new level is a real event: the badge flies to the middle of the window, charges up, breaks open and comes back with the new level. Click the badge to see it again; a click or Escape skips it.
 - The badge has its own colours and wings for each rank.
 - Library: games glide to their new places when you sort, filter or search, and a game leans towards the mouse with a flash of light.

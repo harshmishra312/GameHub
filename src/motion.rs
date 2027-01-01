@@ -1,13 +1,21 @@
 //! Small movements of buttons, switches and lists. Each one plays once and stops, or runs only while something is going on.
-use crate::fx::{CYAN, PINK, VIOLET, clock, ease, smooth};
-use crate::ui::{ACCENT, BG, CARD, DIM, HOVER, LINE, TEXT, WARM};
+use crate::fx::{CYAN, PINK, VIOLET, clock, dice, ease, smooth};
+use crate::ui::{ACCENT, BG, GOOD, CARD, DIM, HOVER, TEXT, WARM};
 use eframe::egui::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 
-static ON: AtomicBool = AtomicBool::new(true);
-/// "Moving lights and animations" in Settings.
-pub fn set(on: bool) { ON.store(on, Ordering::Relaxed) }
-pub fn on() -> bool { ON.load(Ordering::Relaxed) }
+/// What can be switched off on its own in Settings.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Part { Lights, Party, Live, Play, Metal, Mouse, Pages, Level }
+static ON: AtomicU16 = AtomicU16::new(u16::MAX);
+pub fn set(s: &crate::config::Settings) {
+    let e = &s.effects;
+    let bits = [e.lights, e.party, e.live, e.play, e.metal, e.mouse, e.pages, e.level].iter().enumerate().map(|(i, b)| (*b as u16) << i).sum::<u16>() | 1 << 15;
+    ON.store(if s.motion { bits } else { 0 }, Ordering::Relaxed)
+}
+/// "All animations" in Settings.
+pub fn on() -> bool { ON.load(Ordering::Relaxed) != 0 }
+pub fn is(p: Part) -> bool { ON.load(Ordering::Relaxed) >> p as u16 & 1 == 1 }
 
 /// The one place where these movements ask for their next picture.
 fn again(ctx: &Context) { ctx.request_repaint() }
@@ -90,7 +98,7 @@ fn band<const K: usize>(p: &Painter, v: &[(Pos2, Vec2, f32)], r: Option<Rect>, a
 pub fn metal(ui: &Ui, id: Id, r: Rect, round: f32) {
     let ctx = ui.ctx();
     let id = id.with("metal");
-    let mouse = ctx.input(|i| i.pointer.latest_pos()).filter(|_| on());
+    let mouse = ctx.input(|i| i.pointer.latest_pos()).filter(|_| is(Part::Metal));
     let near = mouse.map_or(0.0, |m| smooth(1.5 - r.distance_to_pos(m) / 35.0));
     let (pull, _) = chase(ctx, id, near, 260.0, 15.0);
     // It lets go from where it was last held.
@@ -98,7 +106,7 @@ pub fn metal(ui: &Ui, id: Id, r: Rect, round: f32) {
         Some(m) => { ctx.data_mut(|d| d.insert_temp(id.with("tip"), m)); m }
         None => ctx.data(|d| d.get_temp(id.with("tip"))).unwrap_or(r.center()),
     };
-    let t = clock(ctx, on());
+    let t = clock(ctx, Part::Metal);
     let lean = (tip - r.center()).x * 0.012 * pull;
     let mut v = outline(r, round, 14, 12);
     let held: Vec<f32> = v.iter_mut().map(|(q, n, _)| {
@@ -112,12 +120,12 @@ pub fn metal(ui: &Ui, id: Id, r: Rect, round: f32) {
     band(ui.painter(), &v, None, |i| {
         let a = v[i].1.angle();
         let f = 2.0 * a + 0.35 * t + lean * 4.0;
-        let bright = (0.5 + 0.34 * f.sin() + 0.2 * (2.5 * f + 1.0).sin() + 0.35 * held[i].max(0.0)).clamp(0.0, 1.0).powf(1.2);
+        let bright = (0.5 + 0.34 * f.sin() + 0.2 * (2.5 * f + 1.0).sin() + 0.35 * held[i].max(0.0)).clamp(0.0, 1.0).powf(0.85);
         let steel = Color32::from_rgb(74, 80, 112).lerp_to_gamma(Color32::from_rgb(248, 249, 255), bright);
         // A trace of colour where light turns to dark, as on real chrome.
         let hue = (1.5 * f + 0.8).sin();
         let c = steel.lerp_to_gamma(if hue > 0.0 { WARM } else { CYAN }, 0.30 * hue.abs().powi(6));
-        let w = 0.9 * (1.0 + 1.3 * held[i].max(0.0));
+        let w = 1.15 * (1.0 + 1.3 * held[i].max(0.0));
         [(-w - 0.8, Color32::TRANSPARENT), (-w, c), (w, c), (w + 0.8, Color32::TRANSPARENT)]
     });
 }
@@ -213,6 +221,106 @@ pub fn bent(p: &Painter, tex: TextureId, pic: Rect, r: Rect, from: Pos2, u: f32)
     p.add(m);
 }
 
+/// The corners of the large picture, which lies just inside its frame of 20.
+const ROUND: f32 = 19.25;
+/// How much of its size a dot may have so that it stays inside the rounded outline; 0 when it has no room.
+fn room(r: Rect, c: Pos2, s: Vec2, k: f32) -> f32 {
+    let inner = r.shrink(ROUND);
+    let out = vec2(if c.x < r.center().x { -0.5 } else { 0.5 }, if c.y < r.center().y { -0.5 } else { 0.5 }) * s;
+    let fits = |k: f32| inner.distance_to_pos(c + out * k) <= ROUND + 0.01;
+    (0..12).map(|i| k * (1.0 - i as f32 / 12.0)).find(|k| fits(*k)).unwrap_or(0.0)
+}
+/// How far each point of the picture is off and how fast it moves, where the mouse was, and when.
+type Liquid = (Vec<(Vec2, Vec2)>, Option<Pos2>, f64);
+/// A large picture. `age` is how long it is there: first it is a field of dots that grow together.
+/// After that the mouse drags it along like something liquid, and it wobbles back into place.
+pub fn picture(ui: &Ui, id: Id, r: Rect, tex: TextureId, uv: Rect, age: f32) {
+    let p = ui.painter();
+    let whole = |a: f32| epaint::RectShape::filled(r, ROUND, Color32::WHITE.gamma_multiply(a)).with_texture(tex, uv);
+    let quad = |m: &mut Mesh, q: Rect, c: Color32| {
+        let at = |v: Pos2| uv.lerp_inside((v - r.min) / r.size());
+        m.add_rect_with_uv(q, Rect::from_min_max(at(q.min), at(q.max)), c);
+    };
+    // The dots run 1.7 times as fast as the times written below.
+    let age = age * 1.7;
+    let id = id.with("liquid");
+    if age < DOTS {
+        again(ui.ctx());
+        // The same picture was on the page before; what the mouse did to it there must not come along.
+        ui.ctx().data_mut(|d| d.remove_temp::<Liquid>(id));
+        let n = (r.size() / 15.0).round().max(Vec2::splat(1.0));
+        let s = r.size() / n;
+        let mut m = Mesh::with_texture(tex);
+        for y in 0..n.y as i64 { for x in 0..n.x as i64 {
+            let c = r.min + s * vec2(x as f32 + 0.5, y as f32 + 0.5);
+            let d = 0.16 + 0.3 * x as f32 / n.x + 0.16 * dice(x, y);
+            let k = room(r, c, s, 0.24 + 0.76 * smooth((age - d) / 0.26));
+            if k <= 0.0 { continue }
+            quad(&mut m, Rect::from_center_size(c, s * k), Color32::WHITE.gamma_multiply(ease((age - 0.5 * d + 0.06) / 0.14)));
+        } }
+        p.add(whole(smooth((age - 0.62) / (DOTS - 0.64))));
+        p.add(m);
+        return
+    }
+    p.add(whole(1.0));
+    const X: usize = 36;
+    const Y: usize = 10;
+    // The rounded ends stand still; the sheet between them is held at its edges.
+    let q = r.shrink2(vec2(20.0, 0.0));
+    let (ctx, now) = (ui.ctx(), time(ui.ctx()));
+    let (mut v, was, last) = ctx.data_mut(|d| d.remove_temp::<Liquid>(id)).unwrap_or((vec![], None, now));
+    let mouse = ctx.input(|i| i.pointer.latest_pos()).filter(|_| is(Part::Mouse) && ui.rect_contains_pointer(r));
+    let push = match (mouse, was) { (Some(a), Some(b)) => { let d = a - b; d.normalized() * d.length().min(60.0) }, _ => Vec2::ZERO };
+    if v.is_empty() && push != Vec2::ZERO { v = vec![(Vec2::ZERO, Vec2::ZERO); (X + 1) * (Y + 1)] }
+    if !is(Part::Mouse) { v.clear() }
+    if !v.is_empty() {
+        let dt = (now - last).clamp(0.0, 0.034) as f32 / 4.0;
+        let mut rest = push == Vec2::ZERO;
+        let mut m = Mesh::with_texture(tex);
+        for (i, (o, w)) in v.iter_mut().enumerate() {
+            let at = vec2((i % (X + 1)) as f32 / X as f32, (i / (X + 1)) as f32 / Y as f32);
+            let c = q.lerp_inside(at);
+            if let Some(m) = mouse { *o += push * 0.6 * (-(c - m).length_sq() / 5200.0).exp() }
+            *o = o.normalized() * o.length().min(36.0);
+            for _ in 0..4 {
+                *w += (*o * -170.0 - *w * 9.0) * dt;
+                *o += *w * dt;
+            }
+            rest &= o.length() < 0.3 && w.length() < 5.0;
+            let edge = (c.x - q.left()).min(q.right() - c.x).min(c.y - q.top()).min(q.bottom() - c.y);
+            m.vertices.push(epaint::Vertex { pos: c + *o * smooth(edge / 70.0), uv: uv.lerp_inside((c - r.min) / r.size()), color: Color32::WHITE });
+        }
+        for y in 0..Y { for x in 0..X {
+            let i = (y * (X + 1) + x) as u32;
+            m.add_triangle(i, i + 1, i + X as u32 + 1);
+            m.add_triangle(i + 1, i + X as u32 + 1, i + X as u32 + 2);
+        } }
+        if rest { v.clear() } else { p.add(m); again(ctx) }
+    }
+    ctx.data_mut(|d| d.insert_temp(id, (v, mouse, now)));
+}
+/// How long the dots take.
+pub const DOTS: f32 = 0.95;
+/// A faint net of lines that is drawn towards the mouse.
+pub fn grid(ui: &Ui, p: &Painter, r: Rect, id: Id) {
+    let ctx = ui.ctx();
+    let mouse = ctx.input(|i| i.pointer.latest_pos()).filter(|_| is(Part::Mouse) && ui.rect_contains_pointer(r));
+    let (k, _) = chase(ctx, id, mouse.is_some() as u8 as f32, 130.0, 11.0);
+    let tip = match mouse {
+        Some(m) => { ctx.data_mut(|d| d.insert_temp(id.with("tip"), m)); m }
+        None => ctx.data(|d| d.get_temp(id.with("tip"))).unwrap_or(r.center()),
+    };
+    let st = Stroke::new(1.0, HOVER.gamma_multiply(0.55));
+    let bend = |q: Pos2| { let d = tip - q; q + d * 0.5 * k * (-d.length_sq() / 6400.0).exp() };
+    let gap = 24.0;
+    let line = |a: Pos2, b: Pos2, near: bool| if near && k != 0.0 {
+        let n = ((b - a).length() / 12.0).ceil() as usize;
+        p.add(Shape::line((0..=n).map(|i| bend(a.lerp(b, i as f32 / n as f32))).collect(), st));
+    } else { p.line_segment([a, b], st); };
+    for i in 1..((r.width() - 2.0) / gap) as i32 { let x = r.left() + gap * i as f32; line(pos2(x, r.top() + 1.0), pos2(x, r.bottom() - 1.0), (x - tip.x).abs() < 230.0) }
+    for i in 1..=((r.height() - 2.0) / gap) as i32 { let y = r.top() + gap * i as f32; line(pos2(r.left() + 1.0, y), pos2(r.right() - 1.0, y), true) }
+}
+
 /// The knob of a switch: long while it travels, flat for a moment when it hits the end.
 pub fn knob(ctx: &Context, p: &Painter, id: Id, q: Rect, on: bool, r: f32, col: Color32) -> f32 {
     let (x, v) = chase(ctx, id.with("knob"), on as u8 as f32, 420.0, 23.0);
@@ -225,18 +333,35 @@ pub fn knob(ctx: &Context, p: &Painter, id: Id, q: Rect, on: bool, r: f32, col: 
     x.clamp(0.0, 1.0)
 }
 fn egui_lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+/// A switch: a ring with a small knob that has air around it. Switched on, the knob draws a streak of light behind it.
+pub fn switch(ctx: &Context, p: &Painter, id: Id, q: Rect, on: bool, col: Color32, hot: bool) {
+    let k = ctx.animate_bool(id.with("fill"), on);
+    let ring = DIM.gamma_multiply(if hot { 0.75 } else { 0.45 }).lerp_to_gamma(if hot { col.lerp_to_gamma(Color32::WHITE, 0.3) } else { col }, k);
+    p.rect(q, q.height() / 2.0, BG.lerp_to_gamma(col, 0.14 * k), Stroke::new(1.5, ring), StrokeKind::Inside);
+    let streak = p.add(Shape::Noop);
+    let x = knob(ctx, p, id, q, on, q.height() / 2.0 - 5.5, TEXT);
+    let (a, b) = (q.left() + 7.0, egui_lerp(q.left(), q.right() - q.height(), x) + q.height() / 2.0);
+    if x > 0.02 {
+        // Thin and faint where it began, full at the knob.
+        let (c, y) = (col.gamma_multiply((x * 3.0).min(1.0)), q.center().y);
+        let mut m = Mesh::default();
+        for (x, h, c) in [(a, 0.8, c.lerp_to_gamma(CYAN, 0.9).gamma_multiply(0.35)), (a + (b - a) * 0.45, 1.5, c.lerp_to_gamma(CYAN.gamma_multiply((x * 3.0).min(1.0)), 0.6)), (b, 1.9, c)] {
+            for (dy, c) in [(-h - 0.8, Color32::TRANSPARENT), (-h, c), (h, c), (h + 0.8, Color32::TRANSPARENT)] { m.colored_vertex(pos2(x, y + dy), c) }
+        }
+        for s in [0u32, 4] { for i in s..s + 3 { m.add_triangle(i, i + 1, i + 4); m.add_triangle(i + 1, i + 4, i + 5) } }
+        p.set(streak, m);
+    }
+}
 /// An on/off setting.
 pub fn toggle(ui: &mut Ui, v: &mut bool, t: &str) -> Response {
     let g = ui.painter().layout_no_wrap(t.into(), FontId::proportional(14.5), TEXT);
-    let (r, mut resp) = ui.allocate_exact_size(vec2(50.0 + g.size().x, 24.0), Sense::click());
+    let (r, mut resp) = ui.allocate_exact_size(vec2(51.0 + g.size().x, 26.0), Sense::click());
     if resp.clicked() { *v = !*v; resp.mark_changed(); }
     resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *v, t));
     if ui.is_rect_visible(r) {
         let hot = resp.hovered() || resp.has_focus();
-        let q = Rect::from_min_size(pos2(r.left(), r.center().y - 10.5), vec2(38.0, 21.0));
-        let k = ui.ctx().animate_bool(resp.id.with("fill"), *v);
-        ui.painter().rect(q, 10.5, LINE.lerp_to_gamma(ACCENT, k), Stroke::new(1.0, if hot { ACCENT.lerp_to_gamma(Color32::WHITE, 0.3 * k) } else { HOVER.lerp_to_gamma(ACCENT, k) }), StrokeKind::Inside);
-        knob(ui.ctx(), ui.painter(), resp.id, q, *v, 7.5, DIM.lerp_to_gamma(Color32::WHITE, 0.4 + 0.6 * k));
+        let q = Rect::from_min_size(pos2(r.left(), r.center().y - 10.5), vec2(40.0, 21.0));
+        switch(ui.ctx(), ui.painter(), resp.id, q, *v, GOOD, hot);
         ui.painter().galley(pos2(q.right() + 10.0, r.center().y - g.size().y / 2.0), g, TEXT);
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -405,6 +530,8 @@ pub fn follow(ctx: &Context, to: Rect) -> Rect {
     let left = chase(ctx, id.with("left"), to.left(), 300.0, 32.0).0;
     Rect::from_min_max(pos2(left, top.min(low - 8.0)), pos2(to.right(), low))
 }
+/// How far a box has opened, from 0 to 1 and for a moment a little more.
+pub fn unroll(ctx: &Context, id: Id, open: bool) -> f32 { chase(ctx, id, open as u8 as f32, 170.0, 21.0).0.clamp(0.0, 1.05) }
 /// The width of a text box that opens up while it is used.
 pub fn widen(ctx: &Context, key: &str, open: bool, small: f32, big: f32) -> f32 {
     small + (big - small) * chase(ctx, Id::unique(key), open as u8 as f32, 260.0, 30.0).0.clamp(0.0, 1.05)
@@ -476,6 +603,74 @@ mod tests {
             busy += (i > 21 && wait < std::time::Duration::from_millis(50)) as i32;
         }
         assert!(wait > std::time::Duration::from_secs(1) && busy > 10 && busy < 110, "{wait:?} {busy}");
+    }
+    /// The picture follows the mouse, stays inside its frame, and then nothing asks for pictures any more.
+    #[test]
+    fn the_picture_and_the_grid_come_to_rest() {
+        let ctx = Context::default();
+        fonts(&ctx);
+        let r = Rect::from_min_size(pos2(50.0, 100.0), vec2(800.0, 200.0));
+        let (mut t, mut most, mut wait) = (0.0, 0, std::time::Duration::ZERO);
+        for i in 0..330 {
+            t += 1.0 / 60.0;
+            let m = if i < 60 { Some(pos2(300.0 + 5.0 * i as f32, 200.0)) } else if i == 60 { Some(pos2(880.0, 590.0)) } else { None };
+            let (w, s) = step(&ctx, t, m, |ui| {
+                picture(ui, Id::unique("pic"), r, TextureId::default(), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), 9.0);
+                grid(ui, ui.painter(), r, Id::unique("net"));
+            });
+            wait = w;
+            for s in &s { if let Shape::Mesh(m) = &s.shape {
+                most = most.max(m.vertices.len());
+                m.vertices.iter().for_each(|v| assert!(r.expand(0.1).contains(v.pos), "{i} {:?}", v.pos));
+            } }
+            if i == 329 { assert!(!s.iter().any(|s| matches!(s.shape, Shape::Mesh(_)))) }
+        }
+        assert!(most == 37 * 11 && wait > std::time::Duration::from_secs(1), "{most} {wait:?}");
+    }
+    /// Neither the dots nor the light nor the dark side reach past the rounded corners.
+    #[test]
+    fn nothing_leaks_at_the_corners() {
+        let ctx = Context::default();
+        fonts(&ctx);
+        let inside = |r: Rect, q: f32, m: &Mesh| m.vertices.iter().for_each(|v| assert!(r.shrink(q).distance_to_pos(v.pos) <= q + 0.1, "{:?}", v.pos));
+        for w in [500.0, 871.0, 1204.5] {
+            let r = Rect::from_min_size(pos2(50.0, 100.0), vec2(w, 214.0));
+            for i in 0..45 {
+                let (_, s) = step(&ctx, 1.0 + i as f64, None, |ui| {
+                    picture(ui, Id::unique("dots"), r, TextureId::default(), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), i as f32 * 0.02);
+                    crate::fx::stripes(ui.painter(), r, ROUND, 0.0, &[(r.left(), WARM), (r.left() + 19.0, WARM), (r.left() + w * 0.75, Color32::TRANSPARENT)]);
+                    crate::fx::shine(ui.painter(), r, ROUND, i as f32 / 44.0, 0.3);
+                    crate::fx::ink(ui.painter(), r, ROUND, 100.0, CYAN, i as f32);
+                });
+                let n = s.iter().filter_map(|s| if let Shape::Mesh(m) = &s.shape { inside(r, ROUND, m); Some(m) } else { None }).count();
+                assert!(n >= 1);
+            }
+        }
+    }
+    /// What the mouse did to the picture on one page does not show up on the next, and no piece of it folds over.
+    #[test]
+    fn the_next_page_starts_with_a_still_picture() {
+        let ctx = Context::default();
+        fonts(&ctx);
+        let r = Rect::from_min_size(pos2(50.0, 100.0), vec2(920.0, 205.0));
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        let mut t = 0.0;
+        let mut show = |m: Pos2, age: f32| { t += 1.0 / 60.0; step(&ctx, t, Some(m), |ui| picture(ui, Id::unique("pic"), r, TextureId::default(), uv, age)).1 };
+        let mut moved = false;
+        for i in 0..40 {
+            for s in show(pos2(200.0 + 15.0 * i as f32, 110.0 + 180.0 * (i % 2) as f32), 9.0) { if let Shape::Mesh(m) = &s.shape {
+                moved = true;
+                for k in m.indices.chunks(3) {
+                    let [a, b, c] = [0, 1, 2].map(|j| m.vertices[k[j] as usize]);
+                    let turn = |a: Pos2, b: Pos2, c: Pos2| { let (u, v) = (b - a, c - a); u.x * v.y - u.y * v.x };
+                    assert!(turn(a.pos, b.pos, c.pos) * turn(a.uv, b.uv, c.uv) > 0.0, "folded at {i}: {:?}", a.pos);
+                }
+            } }
+        }
+        assert!(moved);
+        let here = pos2(300.0, 200.0);
+        show(here, 0.1);
+        assert!(!show(here, 9.0).iter().any(|s| matches!(s.shape, Shape::Mesh(_))));
     }
     #[test]
     fn the_play_sweep_ends() {

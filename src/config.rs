@@ -18,8 +18,9 @@ pub struct Settings {
     pub scan_level: u8,
     /// Encrypted for this Windows account.
     pub steam_key: String,
-    /// Slowly moving lights behind the pages.
+    /// All movement; off beats everything in `effects`.
     pub motion: bool,
+    pub effects: Effects,
     /// Get missing pictures from the stores.
     pub fetch_art: bool,
     /// Have a free service draw what no store has. Its first name was on by default in 0.6.0.
@@ -27,6 +28,27 @@ pub struct Settings {
     pub draw_art: bool,
     /// Opened by Windows at sign-in, the window waits in the taskbar.
     pub start_min: bool,
+    /// Hidden games stand in the dashboard and calendar as "Hidden game"; off leaves them out. Their time counts either way.
+    pub show_hidden: bool,
+    /// Game and setup folders with a closed eye: everything inside is hidden, also what comes later.
+    pub hidden_dirs: Vec<String>,
+}
+
+/// The movements that can be switched off one by one.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Effects {
+    pub lights: bool,
+    pub party: bool,
+    pub live: bool,
+    pub play: bool,
+    pub metal: bool,
+    pub mouse: bool,
+    pub pages: bool,
+    pub level: bool,
+}
+impl Default for Effects {
+    fn default() -> Self { Effects { lights: true, party: true, live: true, play: true, metal: true, mouse: true, pages: true, level: true } }
 }
 
 /// Where the window was left. Kept apart from the settings: it changes often and may be lost.
@@ -74,7 +96,8 @@ impl Default for Settings {
         Settings {
             game_dirs: vec![], setup_dirs: vec![], backup_dir: String::new(), extract_dest: String::new(),
             extract_pw: String::new(), extract_name_from_folder: false, extract_open_done: true,
-            reg_backup: true, to_recycle: true, scan_level: 1, steam_key: String::new(), motion: true, fetch_art: true, draw_art: false, start_min: true,
+            reg_backup: true, to_recycle: true, scan_level: 1, steam_key: String::new(), motion: true, effects: Effects::default(), fetch_art: true, draw_art: false, start_min: true,
+            show_hidden: true, hidden_dirs: vec![],
         }
     }
 }
@@ -154,5 +177,22 @@ mod tests {
         assert_eq!(p, back);
         // A file from another version still opens.
         assert_eq!(serde_json::from_str::<Place>(r#"{"sort":"Recent","new":1}"#).unwrap().sort, "Recent");
+    }
+}
+
+#[cfg(test)]
+mod effect_tests {
+    use super::*;
+    /// A file from before the single switches keeps its main switch, and everything else starts on.
+    #[test]
+    fn older_settings_keep_their_choice() {
+        let s: Settings = serde_json::from_str(r#"{"motion":false}"#).unwrap();
+        assert!(!s.motion && s.effects.party && s.effects.level);
+        assert!(s.show_hidden && s.hidden_dirs.is_empty());
+        let mut s: Settings = serde_json::from_str(r#"{"effects":{"metal":false}}"#).unwrap();
+        assert!(s.motion && !s.effects.metal && s.effects.mouse);
+        s.effects.party = false;
+        let s: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(!s.effects.party && !s.effects.metal && s.effects.lights);
     }
 }

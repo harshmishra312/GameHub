@@ -90,10 +90,18 @@ impl App {
         w[i].playing = true;
         Rc::new(w)
     }
+    fn unseen(&self, s: &Slot) -> bool {
+        self.secret.contains(&s.name.to_lowercase()) || self.game(s.game).is_some_and(|g| g.hidden)
+    }
+    /// What may be drawn: all of it, or without the hidden games if the person wants them left out.
+    fn drawn(&self, v: &Rc<Vec<Slot>>) -> Rc<Vec<Slot>> {
+        if self.set.show_hidden || !v.iter().any(|s| self.unseen(s)) { return v.clone() }
+        Rc::new(v.iter().filter(|s| !self.unseen(s)).cloned().collect())
+    }
     /// Colour and shown name. Games the person hides are there, but unnamed.
     fn face(&mut self, s: &Slot) -> (Option<Game>, String, Color32) {
+        if self.unseen(s) { return (None, HIDDEN.into(), DIM) }
         match self.game(s.game).cloned() {
-            Some(g) if g.hidden => (None, "Hidden game".into(), DIM),
             Some(g) => {
                 self.icon(g.id, &g.exe);
                 let c = self.tints.get(&g.id).copied().unwrap_or(ACCENT);
@@ -155,6 +163,7 @@ impl App {
         let pick = self.strip_day.unwrap_or(today).min(today);
         let first = today - 7 * ((today - pick) / 7) - 6;
         let v = self.slots(first, 7);
+        let v = self.drawn(&v);
         ui.horizontal(|ui| {
             fx::heading(ui, fx::VIOLET, "Calendar");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(dim(fmt_span(first, first + 6))));
@@ -234,16 +243,21 @@ impl App {
         let all = ui.available_rect_before_wrap();
         let side = if all.width() > 720.0 { 276.0 } else { 0.0 };
         let left = Rect::from_min_max(all.min, pos2(all.right() - side - if side > 0.0 { 28.0 } else { 14.0 }, all.bottom()));
+        // The totals count everything, also what isn't drawn.
+        let mut sums = vec![0i64; days as usize];
+        for p in pieces(&v, off, first, days, 0) { sums[(p.day - first) as usize] += p.to - p.from }
+        let none = v.is_empty();
+        let v = self.drawn(&v);
         let ps = pieces(&v, off, first, days, (22.0 / HOUR * 3600.0) as i64);
         let mut c = ui.new_child(UiBuilder::new().id_salt("grid").max_rect(left));
-        if v.is_empty() && !self.cal_week { self.quiet(&mut c) } else { self.grid(&mut c, &v, &ps, first, days) }
+        if none && !self.cal_week { self.quiet(&mut c) } else { self.grid(&mut c, &v, &ps, &sums, first, days) }
         if side > 0.0 {
             let mut c = ui.new_child(UiBuilder::new().id_salt("side").max_rect(Rect::from_min_max(pos2(all.right() - side - 14.0, all.top()), all.max)));
             ScrollArea::vertical().id_salt("cal-side").auto_shrink(false).show(&mut c, |ui| {
                 ui.set_width(side);
                 ui.spacing_mut().item_spacing.y = 10.0;
                 self.month(ui, first, days);
-                self.day_games(ui, &v, &ps, days);
+                self.day_games(ui, &v, &ps, sums.iter().sum(), days);
             });
         }
         ui.advance_cursor_after_rect(all);
@@ -260,7 +274,7 @@ impl App {
     }
 
     /// Hours run down the page, one column per day.
-    fn grid(&mut self, ui: &mut Ui, v: &[Slot], ps: &[Piece], first: i64, days: i64) {
+    fn grid(&mut self, ui: &mut Ui, v: &[Slot], ps: &[Piece], sums: &[i64], first: i64, days: i64) {
         const GUTTER: f32 = 56.0;
         let (today, off) = (Self::today(), utc_offset());
         let w = ui.available_width() - 12.0;
@@ -269,7 +283,7 @@ impl App {
         let mut go = None;
         for i in 0..days {
             let day = first + i;
-            let sum: i64 = ps.iter().filter(|p| p.day == day).map(|p| p.to - p.from).sum();
+            let sum = sums[i as usize];
             let r = Rect::from_min_size(pos2(head.left() + GUTTER + cw * i as f32, head.top()), vec2(cw, 58.0)).shrink2(vec2(3.0, 0.0));
             let resp = ui.interact(r, ui.scope_id().with(("head", i)), if days > 1 && day <= today { Sense::click() } else { Sense::hover() });
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, fmt_day_long(day)));
@@ -435,7 +449,7 @@ impl App {
     }
 
     /// Every game of the day or week, and how long on which day.
-    fn day_games(&mut self, ui: &mut Ui, v: &[Slot], ps: &[Piece], days: i64) {
+    fn day_games(&mut self, ui: &mut Ui, v: &[Slot], ps: &[Piece], total: i64, days: i64) {
         struct Sum { slot: usize, secs: i64, away: i64, sessions: Vec<usize>, days: Vec<(i64, i64)> }
         let mut l: Vec<Sum> = vec![];
         for p in ps {
@@ -448,7 +462,6 @@ impl App {
             match s.days.last_mut() { Some(d) if d.0 == p.day => d.1 += n, _ => s.days.push((p.day, n)) }
         }
         l.sort_by_key(|x| -x.secs);
-        let total: i64 = l.iter().map(|x| x.secs).sum();
         let mut open = None;
         card(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -456,7 +469,7 @@ impl App {
                 fx::heading(ui, WARM, if days == 1 { "This day" } else { "This week" });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(bold(if total > 0 { fmt_dur(total) } else { "–".into() }, 16.0).color(WARM)));
             });
-            if l.is_empty() { ui.label(dim("Nothing played.")); }
+            if total == 0 { ui.label(dim("Nothing played.")); }
             for x in &l {
                 let (g, name, col) = self.face(&v[x.slot]);
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());

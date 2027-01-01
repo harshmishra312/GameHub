@@ -223,9 +223,8 @@ fn tiles(ui: &mut Ui, v: &[(Glyph, Color32, &str, &str)], state: impl Fn(usize) 
                     p.rect_filled(Rect::from_min_max(b - vec2(0.0, 7.0 + 5.0 * k as f32), b + vec2(5.0, 0.0)), 1.5, if k < n { tone } else { LINE });
                 },
                 Mark::Switch => {
-                    let q = Rect::from_center_size(pos2(r.right() - 38.0, r.top() + 36.0), vec2(40.0, 22.0));
-                    p.rect(q, 11.0, LINE.lerp_to_gamma(*col, a), Stroke::new(1.2, tone), StrokeKind::Inside);
-                    motion::knob(ui.ctx(), &p, resp.id, q, on, 7.0, TEXT);
+                    let q = Rect::from_center_size(pos2(r.right() - 38.0, r.top() + 36.0), vec2(40.0, 21.0));
+                    motion::switch(ui.ctx(), &p, resp.id, q, on, *col, hot > 0.5);
                 }
             }
             ui.painter().rect_stroke(r, 14.0, Stroke::new(1.0 + 0.8 * a, LINE.lerp_to_gamma(*col, a.max(0.6 * hot))), StrokeKind::Inside);
