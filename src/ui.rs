@@ -1,4 +1,5 @@
 //! The window. Everything slow runs on a background thread and reports back as an `Ev`.
+use crate::motion::{self, Orb};
 use crate::config::{Place, Settings, data_dir};
 use crate::db::{Db, Game, Mate, Session, Stats};
 use crate::extract::{Fail, Job, Msg};
@@ -206,6 +207,8 @@ struct App {
     ex: Extract,
     wiz: Option<Wizard>,
     toast: Option<(String, Color32, f64)>,
+    /// Where Play was clicked: the box, the button's place in it, and when.
+    swept: Option<(Id, Vec2, f64)>,
     /// Counts presses on Play, so a game still waiting for Steam gives way to a newer one.
     turn: Arc<AtomicU64>,
     /// The game waiting for Steam.
@@ -514,6 +517,7 @@ pub fn back_button(ui: &mut Ui, on: bool) -> bool {
     let c = r.center();
     ui.painter().circle(c, 15.0, if hot { HOVER } else { CARD.gamma_multiply(if on { 0.8 } else { 0.3 }) }, Stroke::new(1.0, if hot { ACCENT } else { LINE }));
     ui.painter().add(Shape::line(vec![c + vec2(2.5, -5.5), c + vec2(-3.0, 0.0), c + vec2(2.5, 5.5)], Stroke::new(2.0, if on { TEXT } else { LINE })));
+    if on { motion::metal(ui, resp.id, r.shrink(1.0), 15.0) }
     if on { resp.on_hover_text("Back").on_hover_cursor(CursorIcon::PointingHand).clicked() } else { false }
 }
 /// The play corner of a tile: fills the tile's own rounded corner completely.
@@ -537,7 +541,7 @@ struct Hero {
     open: bool,
 }
 /// The one warm button, so it is always clear where to click to play.
-fn play_button(ui: &mut Ui) -> bool {
+fn play_button(ui: &mut Ui) -> (bool, Pos2) {
     let (r, resp) = ui.allocate_exact_size(vec2(116.0, 40.0), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Play"));
     let h = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
@@ -547,7 +551,8 @@ fn play_button(ui: &mut Ui) -> bool {
     let c = pos2(r.left() + 34.0, r.center().y);
     ui.painter().add(Shape::convex_polygon(vec![c + vec2(-5.0, -7.0), c + vec2(7.0, 0.0), c + vec2(-5.0, 7.0)], ink, Stroke::NONE));
     ui.painter().text(pos2(c.x + 16.0, c.y), Align2::LEFT_CENTER, "Play", FontId::new(17.0, FontFamily::Name("bold".into())), ink);
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    motion::metal(ui, resp.id, r, 20.0);
+    (resp.on_hover_cursor(CursorIcon::PointingHand).clicked(), r.center())
 }
 /// Takes the place of Play while the game runs.
 fn playing_pill(ui: &mut Ui, col: Color32, secs: i64, t: f32) {
@@ -558,7 +563,8 @@ fn playing_pill(ui: &mut Ui, col: Color32, secs: i64, t: f32) {
     ui.painter().rect(r, 20.0, BG.gamma_multiply(0.8), Stroke::new(1.5, col), StrokeKind::Inside);
     fx::bars(ui.painter(), pos2(r.left() + 30.0, r.center().y), col, t);
     ui.painter().text(pos2(r.left() + 52.0, r.center().y), Align2::LEFT_CENTER, "Now playing", FontId::new(16.0, FontFamily::Name("bold".into())), TEXT);
-    ui.label(RichText::new(fmt_clock(secs)).font(FontId::new(27.0, FontFamily::Name("head".into()))).color(TEXT));
+    let (c, _) = ui.allocate_exact_size(vec2(130.0, 40.0), Sense::hover());
+    motion::rolling(ui.painter(), Id::unique("pill-clock"), c.left_center(), &fmt_clock(secs), 27.0, TEXT);
 }
 /// The same shape as Play, but quiet.
 fn folder_button(ui: &mut Ui) -> bool {
@@ -577,11 +583,14 @@ fn eye_button(ui: &mut Ui, hidden: bool, t: &str) -> bool {
     let hot = resp.hovered() || resp.has_focus();
     let (p, c) = (ui.painter(), r.center());
     p.circle_filled(c, 18.0, if hot { HOVER } else { CARD.gamma_multiply(0.7) });
+    // It blinks while it changes, and the line through it is drawn in one stroke.
+    let k = if motion::on() { ui.ctx().animate_bool_with_time(resp.id.with("shut"), hidden, 0.26) } else { hidden as u8 as f32 };
+    let wide = 1.0 - 0.9 * (k * std::f32::consts::PI).sin().max(0.0);
     let col = if hidden { DIM } else if hot { WARM } else { TEXT };
-    let lid = |up: f32| -> Vec<Pos2> { (0..=12).map(|i| { let x = i as f32 / 6.0 - 1.0; c + vec2(x * 10.0, up * 6.5 * (1.0 - x * x)) }).collect() };
+    let lid = |up: f32| -> Vec<Pos2> { (0..=12).map(|i| { let x = i as f32 / 6.0 - 1.0; c + vec2(x * 10.0, up * 6.5 * wide * (1.0 - x * x)) }).collect() };
     for up in [-1.0, 1.0] { p.add(Shape::line(lid(up), Stroke::new(1.8, col))); }
-    p.circle_filled(c, 3.2, col);
-    if hidden { p.line_segment([c + vec2(-8.0, 8.0), c + vec2(8.0, -8.0)], Stroke::new(2.2, BAD)); }
+    p.add(Shape::ellipse_filled(c, vec2(3.2, 3.2 * wide), col));
+    if k > 0.0 { let a = c + vec2(-8.0, 8.0); p.line_segment([a, a + vec2(16.0, -16.0) * k], Stroke::new(2.2, BAD)); }
     resp.on_hover_text(t).on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 /// A big button with a picture, a name and one line about it.
@@ -690,14 +699,14 @@ pub fn note(ui: &mut Ui, c: Color32, t: &str) {
 }
 pub fn busy(ui: &mut Ui, t: &str) {
     ui.horizontal(|ui| {
-        ui.spinner();
+        motion::orb(ui, if t.starts_with("Look") { Orb::Look } else if t.starts_with("Delet") { Orb::Delete } else { Orb::Work });
         ui.label(dim(t));
     });
 }
 pub fn hit_row(ui: &mut Ui, tick: Option<&mut bool>, h: &Hit) {
     ui.horizontal(|ui| {
         if let Some(t) = tick {
-            ui.checkbox(t, "");
+            motion::tick(ui, t, false);
         }
         let (t, c) = match h.grade {
             Grade::Confirmed => ("Save", GOOD),
@@ -752,7 +761,7 @@ impl App {
             db, games: vec![], stats: HashMap::new(), page: Page::Library, rx, icon_tx, icons: asked.into_iter().map(|i| (i, None)).collect(), tints: HashMap::new(), blended: false, banner: (top, None),
             search: String::new(), show: place.show.clone(), sort: Sort::from(&place.sort), setups: None, extracted: HashMap::new(), sizes: HashMap::new(), picked_setup: None, deleting: None, watch: None, week: vec![], art: art.into_iter().map(|n| (n, None)).collect(), scanning: true, view: None, dash: None,
             ex: Extract { source: String::new(), chosen: false, remember: !pw.is_empty(), pw, show_pw: false, running: None, log: vec![], progress: None, end: None },
-            wiz: None, toast: None, turn: Arc::default(), waiting: None, needs_steam: HashMap::new(), updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, live: None, refreshed: false, checking: true, ask_update: false, got: None, asked: None, days: place.dash_days.unwrap_or(30), dash_weeks: place.dash_weeks, strip_day: None, cal_week: place.cal_week, cal_day: App::today(), cal_month: { let c = civil(App::today()); (c.0, c.1) }, cal_jump: place.page != "calendar" || place.scroll <= 0.0, cal: HashMap::new(), hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), searches: place.searches.clone(), search_open: false, at: 0.0, restore: Some(place.scroll).filter(|s| *s > 0.0), filling: false, backdrop: (None, None), moved: None, entered: (None, 0.0), since: 9.0, level: place.level, level_up: None, order: vec![], glide: (-9.0, HashMap::new()), place, bg, set,
+            wiz: None, toast: None, swept: None, turn: Arc::default(), waiting: None, needs_steam: HashMap::new(), updated: None, autostart: crate::track::autostart(), key_box: String::new(), db_busy: false, focused: true, live: None, refreshed: false, checking: true, ask_update: false, got: None, asked: None, days: place.dash_days.unwrap_or(30), dash_weeks: place.dash_weeks, strip_day: None, cal_week: place.cal_week, cal_day: App::today(), cal_month: { let c = civil(App::today()); (c.0, c.1) }, cal_jump: place.page != "calendar" || place.scroll <= 0.0, cal: HashMap::new(), hist: vec![], shown: Page::Library, want_back: false, fresh: HashMap::new(), last_backup: (0, None), searches: place.searches.clone(), search_open: false, at: 0.0, restore: Some(place.scroll).filter(|s| *s > 0.0), filling: false, backdrop: (None, None), moved: None, entered: (None, 0.0), since: 9.0, level: place.level, level_up: None, order: vec![], glide: (-9.0, HashMap::new()), place, bg, set,
         };
         a.reload();
         mark("games loaded");
@@ -1270,6 +1279,23 @@ impl App {
         }
     }
 
+    /// Play was clicked in this box: light runs out from the button.
+    fn sweep_from(&mut self, g: &Game, id: Id, r: Rect, from: Pos2) {
+        if self.set.motion && self.waiting != Some(g.id) { self.swept = Some((id, from - r.min, self.bg.ctx.input(|i| i.time))); self.bg.ctx.request_repaint() }
+    }
+    /// The button's place and the seconds since, while that light is on its way.
+    fn sweeping(&self, ui: &Ui, id: Id, r: Rect) -> Option<(Pos2, f32)> {
+        let (_, at, t) = self.swept.filter(|s| s.0 == id)?;
+        Some((r.min + at, (ui.input(|i| i.time) - t) as f32)).filter(|s| s.1 < motion::SWEEP)
+    }
+    /// The game's icon, bent where the light passes.
+    fn swept_icon(&mut self, ui: &Ui, q: Rect, r: Rect, g: &Game, s: Option<(Pos2, f32)>) {
+        match (s, self.icon(g.id, &g.exe)) {
+            (Some((from, u)), Some(t)) => motion::bent(ui.painter(), t.id(), q, r, from, u),
+            _ => self.paint_icon(ui, q, g),
+        }
+    }
+
     fn play(&mut self, g: &Game) {
         use crate::steam_first as steam;
         if self.waiting == Some(g.id) { return }
@@ -1319,6 +1345,8 @@ impl App {
             });
         }
         let col = self.tints.get(&g.id).copied().unwrap_or(ACCENT);
+        let box_id = Id::unique(("hero", g.id));
+        let sweep = self.sweeping(ui, box_id, r);
         ui.painter().rect_filled(r, 20.0, PANEL);
         let own = self.banner.1.clone().filter(|_| self.banner.0 == g.id);
         let art = own.clone().or_else(|| self.art("banner"));
@@ -1337,13 +1365,16 @@ impl App {
             // The room picture steps back, so the game's icon is what you see.
             ui.painter().rect_filled(r, 20.0, Color32::from_rgba_unmultiplied(8, 10, 24, 178));
             glow(&p, pos2(r.right() - 190.0, r.center().y), 200.0, col.gamma_multiply(0.42));
-            self.paint_icon(ui, Rect::from_center_size(pos2(r.right() - 190.0, r.center().y), Vec2::splat(h * 0.64)), g);
+            self.swept_icon(ui, Rect::from_center_size(pos2(r.right() - 190.0, r.center().y), Vec2::splat(h * 0.64)), r, g, sweep);
         }
         if live.is_some() { fx::ink(&p, r.shrink(1.0), 19.0, h * 0.48, col, t) }
         // Light crosses the picture once when the page opens.
         if self.since < fx::ENTER { fx::shine(&p, r, (self.since - 0.15) / 0.9, 0.16) }
         ui.painter().rect_stroke(r, 20.0, Stroke::new(1.0, if live.is_some() { col.gamma_multiply(0.7) } else { LINE }), StrokeKind::Inside);
+        if let Some((from, u)) = sweep { motion::sweep(&p, r.shrink(1.0), 19.0, from, u, col) }
+        if self.waiting == Some(g.id) { motion::beam(ui.painter(), r, 20.0) }
         let mut hit = Hero::default();
+        let mut from = r.center();
         {
             // A child that floats on the strip, so what follows still starts below it.
             let mut c = ui.new_child(UiBuilder::new().max_rect(r.shrink2(vec2(28.0, 20.0))));
@@ -1361,11 +1392,12 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 match live {
                     Some(l) => playing_pill(ui, col, l.now(), t),
-                    None => hit.play = play_button(ui),
+                    None => (hit.play, from) = play_button(ui),
                 }
                 if full { hit.folder = folder_button(ui); }
             });
         }
+        if hit.play { self.sweep_from(g, box_id, r, from) }
         hit.open = resp.clicked() && !hit.play;
         hit
     }
@@ -1375,13 +1407,11 @@ impl App {
             self.back_here(ui);
             ui.label(bold("Library", 24.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add_enabled(!self.scanning, Button::new("Refresh")).on_hover_text("Looks for new and removed games once").clicked() {
+                if motion::morph(ui, !self.scanning, "refresh", if self.scanning { "Refreshing…" } else { "Refresh" }).on_hover_text("Looks for new and removed games once").clicked() {
                     self.refreshed = true;
                     self.scan();
                 }
-                if self.scanning {
-                    ui.spinner();
-                }
+                if self.scanning { motion::orb(ui, Orb::Look) }
                 let n = |f: &dyn Fn(&&Game) -> bool| self.games.iter().filter(|g| g.installed).filter(f).count();
                 let all = n(&|g| !g.hidden);
                 let hid = n(&|g| g.hidden);
@@ -1395,19 +1425,23 @@ impl App {
                 if !opts.iter().any(|o| o.0 == self.show) { self.show.clear() }
                 let now = opts.iter().find(|o| o.0 == self.show).map(|o| label(&o.0, o.1)).unwrap_or_default();
                 ComboBox::from_id_salt("sort").width(130.0).selected_text(match self.sort { Sort::Name => "Name", Sort::Recent => "Last played", Sort::Played => "Most played" }).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.sort, Sort::Name, "Name");
-                    ui.selectable_value(&mut self.sort, Sort::Recent, "Last played");
-                    ui.selectable_value(&mut self.sort, Sort::Played, "Most played");
+                    let age = motion::unfold(ui, "sort-menu");
+                    for (i, (s, t)) in [(Sort::Name, "Name"), (Sort::Recent, "Last played"), (Sort::Played, "Most played")].into_iter().enumerate() {
+                        motion::cascade(ui, age, i, |ui| ui.selectable_value(&mut self.sort, s, t));
+                    }
                 });
                 ui.label(dim("Sort by"));
                 ComboBox::from_id_salt("show").width(150.0).selected_text(now).show_ui(ui, |ui| {
-                    for (s, c) in &opts {
+                    let age = motion::unfold(ui, "show-menu");
+                    for (i, (s, c)) in opts.iter().enumerate() {
                         if s == "hidden" { ui.separator(); }
-                        ui.selectable_value(&mut self.show, s.clone(), label(s, *c));
+                        motion::cascade(ui, age, i, |ui| ui.selectable_value(&mut self.show, s.clone(), label(s, *c)));
                     }
                 });
                 ui.label(dim("Show"));
-                let r = field(ui, TextEdit::singleline(&mut self.search).hint_text("Search").desired_width(170.0).margin(vec2(10.0, 7.0)));
+                let id = Id::unique("search-box");
+                let w = motion::widen(ui.ctx(), "search-width", !self.search.is_empty() || ui.memory(|m| m.has_focus(id)), 120.0, 190.0).min(ui.available_width().max(120.0) - 20.0);
+                let r = field(ui, TextEdit::singleline(&mut self.search).id(id).hint_text("Search").desired_width(w).margin(vec2(10.0, 7.0)));
                 self.recent_searches(ui, &r);
             });
         });
@@ -1508,7 +1542,10 @@ impl App {
                             if resp.hovered() { fx::shine(&p, rect, s, 0.13) }
                         }
                         ui.painter().rect_stroke(rect, 16.0, Stroke::new(1.0 + 0.5 * hot, LINE.lerp_to_gamma(col, 0.75 * hot)), StrokeKind::Inside);
-                        self.paint_icon(ui, Rect::from_center_size(pos2(rect.center().x, rect.top() + 56.0) + lean * 4.0, Vec2::splat((72.0 + 8.0 * hot) * grow)), g);
+                        let sweep = self.sweeping(ui, resp.id, rect);
+                        self.swept_icon(ui, Rect::from_center_size(pos2(rect.center().x, rect.top() + 56.0) + lean * 4.0, Vec2::splat((72.0 + 8.0 * hot) * grow)), rect, g, sweep);
+                        if let Some((from, u)) = sweep { motion::sweep(&p, rect.shrink(1.0), 15.0, from, u, col) }
+                        if self.waiting == Some(g.id) { motion::beam(ui.painter(), rect, 16.0) }
                         let fade = if g.hidden { DIM } else { TEXT };
                         let line = |y: f32, t: String, f: FontId, c: Color32| {
                             let mut j = text::LayoutJob::simple_singleline(t, f, c);
@@ -1525,7 +1562,7 @@ impl App {
                         let st = self.stats.get(&g.id).and_then(|s| s.avg_launch).map(|m| format!("  ·  starts in {}", fmt_ms(m))).unwrap_or_default();
                         line(163.0, if p > 0 { format!("{}{st}", fmt_dur(p)) } else { "Not played yet".into() }, FontId::proportional(12.5), if p > 0 { WARM } else { DIM });
                         if corner_play(ui, rect, resp.id.with("play"), hot) {
-                            if !scrolling { self.note_search(); self.play(g) }
+                            if !scrolling { self.note_search(); self.sweep_from(g, resp.id, rect, rect.min + vec2(22.0, 20.0)); self.play(g) }
                         } else if resp.clicked() && !scrolling {
                             go = Some(g.id);
                         }
@@ -1552,7 +1589,8 @@ impl App {
                 ui.set_width(w);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let mut pick = None;
-                for t in &self.searches {
+                let age = motion::unfold(ui, "recent-searches");
+                for (i, t) in self.searches.iter().enumerate() { motion::cascade(ui, age, i, |ui| {
                     let (q, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
                     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, t));
                     if resp.hovered() || resp.has_focus() { ui.painter().rect_filled(q, 8.0, HOVER); }
@@ -1566,7 +1604,7 @@ impl App {
                     let g = ui.painter().layout_job(j);
                     ui.painter().galley(pos2(q.left() + 32.0, q.center().y - g.size().y / 2.0), g, TEXT);
                     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() { pick = Some(t.clone()) }
-                }
+                }) }
                 if ui.add(Button::new(dim("Clear")).frame(false)).clicked() { self.searches.clear(); self.search_open = false }
                 pick
             }).inner
@@ -1604,7 +1642,10 @@ impl App {
                 let p = ui.painter().with_clip_rect(r.shrink(1.0).intersect(ui.clip_rect()));
                 glow(&p, pos2(r.left() + 84.0, r.center().y), 90.0, col.gamma_multiply(0.3 + 0.2 * hot));
                 ui.painter().rect_stroke(r, 16.0, Stroke::new(1.2, fx::CYAN.gamma_multiply(0.45 + 0.4 * hot)), StrokeKind::Inside);
-                self.paint_icon(ui, Rect::from_center_size(pos2(r.left() + 84.0, r.center().y), Vec2::splat(56.0)), &g);
+                let sweep = self.sweeping(ui, resp.id, r);
+                self.swept_icon(ui, Rect::from_center_size(pos2(r.left() + 84.0, r.center().y), Vec2::splat(56.0)), r, &g, sweep);
+                if let Some((from, u)) = sweep { motion::sweep(&p, r.shrink(1.0), 15.0, from, u, col) }
+                if self.waiting == Some(g.id) { motion::beam(ui.painter(), r, 16.0) }
                 let line = |y: f32, t: String, f: FontId, c: Color32| {
                     let mut j = text::LayoutJob::simple_singleline(t, f, c);
                     j.wrap = text::TextWrapping::truncate_at_width(cw - 142.0);
@@ -1616,7 +1657,7 @@ impl App {
                 line(45.0, format!("Installed {ago}"), FontId::proportional(13.0), fx::CYAN);
                 let play = corner_play(ui, r, resp.id.with("play"), hot);
                 if scrolling { continue }
-                if play { self.play(&g) } else if resp.clicked() { self.open(g.id) }
+                if play { self.sweep_from(&g, resp.id, r, r.min + vec2(22.0, 20.0)); self.play(&g) } else if resp.clicked() { self.open(g.id) }
             }
         });
         ui.add_space(6.0);
@@ -1789,7 +1830,7 @@ impl App {
                     let b = Rect::from_min_max(pos2(r.right() - 110.0, r.center().y - 15.0), pos2(r.right(), r.center().y + 15.0));
                     // A child, so the rows below stay where they are.
                     let mut c = ui.new_child(UiBuilder::new().max_rect(b));
-                    if v.measuring { c.add_sized(b.size(), Spinner::new()); }
+                    if v.measuring { motion::orb_at(&c, b.center(), Orb::Look) }
                     else if c.add_sized(b.size(), Button::new("Measure")).clicked() {
                         v.measuring = true;
                         let (id, d) = (g.id, g.install_dir.clone());
@@ -2010,7 +2051,7 @@ impl App {
         j.wrap = text::TextWrapping::truncate_at_width(r.right() - x - 24.0);
         let gl = p.layout_job(j);
         p.galley(pos2(x, r.top() + 40.0), gl, TEXT);
-        p.text(pos2(x, r.top() + 90.0), Align2::LEFT_CENTER, fmt_clock(l.now()), FontId::new(34.0, FontFamily::Name("head".into())), TEXT);
+        motion::rolling(&p, Id::unique("card-clock"), pos2(x, r.top() + 90.0), &fmt_clock(l.now()), 34.0, TEXT);
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() { self.open(g.id) }
     }
 
@@ -2104,6 +2145,7 @@ impl App {
                 }
             });
             let pic = self.art("extract");
+            let top = ui.cursor().min;
             card(ui, |ui| {
                 if let Some(t) = pic.filter(|_| ui.available_width() > 760.0) {
                     let s = t.resolution_vec2();
@@ -2116,7 +2158,7 @@ impl App {
                         ui.horizontal(|ui| {
                             field(ui, TextEdit::singleline(&mut self.ex.pw).password(!self.ex.show_pw).desired_width(280.0).margin(vec2(10.0, 7.0)));
                             if eye_button(ui, !self.ex.show_pw, if self.ex.show_pw { "Hide the password" } else { "Show the password" }) { self.ex.show_pw = !self.ex.show_pw }
-                            ui.checkbox(&mut self.ex.remember, "Remember it").on_hover_text("Stored encrypted; only your Windows account on this PC can read it");
+                            motion::toggle(ui, &mut self.ex.remember, "Remember it").on_hover_text("Stored encrypted; only your Windows account on this PC can read it");
                         });
                         ui.end_row();
                         ui.label("Put the game in");
@@ -2126,7 +2168,7 @@ impl App {
                         });
                         ui.end_row();
                     });
-                    ui.checkbox(&mut self.set.extract_open_done, "Open the game folder when done");
+                    motion::toggle(ui, &mut self.set.extract_open_done, "Open the game folder when done");
                 });
                 ui.add_space(4.0);
                 if let Some(c) = &self.ex.running {
@@ -2137,6 +2179,7 @@ impl App {
                     self.start_extract();
                 }
             });
+            if run { motion::beam(ui.painter(), Rect::from_min_max(top, pos2(ui.max_rect().right(), ui.min_rect().bottom())), 16.0) }
             if let Some((n, p)) = &self.ex.progress {
                 ui.label(n);
                 ui.add(ProgressBar::new(*p as f32 / 100.0).show_percentage().fill(ACCENT));
@@ -2145,7 +2188,12 @@ impl App {
             }
             match &self.ex.end {
                 Some(Ok(p)) => {
-                    note(ui, GOOD, &format!("Done. The game is in {}", p.display()));
+                    let since = motion::first(ui.ctx(), Id::unique("extract-done"));
+                    Frame::new().fill(GOOD.gamma_multiply(0.12)).stroke(Stroke::new(1.0, GOOD.gamma_multiply(0.6))).corner_radius(8.0).inner_margin(12.0).show(ui, |ui| ui.horizontal(|ui| {
+                        let (q, _) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::hover());
+                        motion::done(ui.painter(), q.center() - vec2(2.0, 0.0), 11.0, since, GOOD);
+                        ui.vertical(|ui| { ui.add_space(4.0); ui.label(format!("Done. The game is in {}", p.display())) });
+                    }));
                     if ui.button("Open folder").clicked() { let _ = shell_open(&p.to_string_lossy(), "", ""); }
                 }
                 Some(Err(Fail::WrongPassword(n))) => note(ui, WARN, &format!("Wrong password for {n}. Click the eye beside the password to see what was typed.")),
@@ -2265,7 +2313,7 @@ impl App {
                     let (s, d, r) = (s.clone(), self.set.setup_dirs.clone(), self.set.to_recycle);
                     self.bg.run(move || { let x = crate::setups::delete(&s, &d, &keep, r); Ev::SetupGone(s.name, x) });
                 }
-                if ui.checkbox(&mut self.set.to_recycle, "To the Recycle Bin").on_hover_text("Off: deleted at once and can't be undone. On: the space is free after you empty the bin.").changed() { self.save_set() }
+                if motion::toggle(ui, &mut self.set.to_recycle, "To the Recycle Bin").on_hover_text("Off: deleted at once and can't be undone. On: the space is free after you empty the bin.").changed() { self.save_set() }
                 if ui.button("Open").clicked() {
                     let d = if s.path.is_dir() { s.path.as_path() } else { s.path.parent().unwrap_or(&s.path) };
                     let _ = shell_open(&d.to_string_lossy(), "", "");
@@ -2274,7 +2322,7 @@ impl App {
                     self.choose_source(&s.path);
                     self.page = Page::Extract;
                 }
-                if size.is_none() { ui.spinner(); }
+                if size.is_none() { motion::orb(ui, Orb::Look) }
             });
             if in_use { ui.label(dim("Being extracted right now.")); }
         });
@@ -2296,6 +2344,7 @@ impl App {
         diary(&format!("extract: started {}", self.ex.source));
         self.ex.log.clear();
         self.ex.end = None;
+        self.bg.ctx.data_mut(|d| d.remove::<f64>(Id::unique("extract-done")));
         let j = Job { source: self.ex.source.trim().trim_matches('"').into(), dest_root: self.set.extract_dest.trim().trim_matches('"').into(), password: self.ex.pw.clone(), name_from_folder: self.set.extract_name_from_folder, previous: self.extracted.get(&norm_path(&self.ex.source)).map(PathBuf::from) };
         let b = self.bg.clone();
         std::thread::spawn(move || {
@@ -2313,12 +2362,12 @@ impl App {
             card(ui, |ui| {
                 ui.label(bold("When Windows starts", 17.0));
                 let (mut icon, mut window) = self.autostart;
-                let mut ch = ui.checkbox(&mut window, "Open GameHub").changed();
+                let mut ch = motion::toggle(ui, &mut window, "Open GameHub").changed();
                 if ch && window { icon = true }
                 ui.indent("min", |ui| {
-                    if ui.add_enabled(window, Checkbox::new(&mut self.set.start_min, "Start minimized")).on_hover_text("Waits in the taskbar until you click it").changed() { self.save_set() }
+                    if ui.add_enabled_ui(window, |ui| motion::toggle(ui, &mut self.set.start_min, "Start minimized")).inner.on_hover_text("Waits in the taskbar until you click it").changed() { self.save_set() }
                 });
-                ch |= ui.add_enabled(!window, Checkbox::new(&mut icon, "Record play time")).on_hover_text("Starts only the small icon next to the clock. It records play time while this window is closed.").changed();
+                ch |= ui.add_enabled_ui(!window, |ui| motion::toggle(ui, &mut icon, "Record play time")).inner.on_hover_text("Starts only the small icon next to the clock. It records play time while this window is closed.").changed();
                 if ch {
                     match crate::track::set_autostart(icon, window) {
                         Ok(_) => self.autostart = (icon, window),
@@ -2328,9 +2377,9 @@ impl App {
             });
             card(ui, |ui| {
                 ui.label(bold("Look", 17.0));
-                if ui.checkbox(&mut self.set.motion, "Moving lights and animations").changed() { self.save_set() }
-                let a = ui.checkbox(&mut self.set.fetch_art, "Get missing game pictures from Steam and Microsoft").on_hover_text("Looks a game up by its name, once. Hidden games are left out.").changed();
-                let b = ui.checkbox(&mut self.set.draw_art, "Let a free AI service draw what the stores don't have").on_hover_text("Sends only the game's name to pollinations.ai. Hidden games are left out.").changed();
+                if motion::toggle(ui, &mut self.set.motion, "Moving lights and animations").changed() { self.save_set() }
+                let a = motion::toggle(ui, &mut self.set.fetch_art, "Get missing game pictures from Steam and Microsoft").on_hover_text("Looks a game up by its name, once. Hidden games are left out.").changed();
+                let b = motion::toggle(ui, &mut self.set.draw_art, "Let a free AI service draw what the stores don't have").on_hover_text("Sends only the game's name to pollinations.ai. Hidden games are left out.").changed();
                 if a || b { self.save_set(); self.fill_covers() }
             });
             let mut changed = false;
@@ -2371,7 +2420,7 @@ impl App {
                         self.db_busy = true;
                         self.bg.run(|| Ev::SaveDb(crate::savedb::update()));
                     }
-                    if self.db_busy { ui.spinner(); }
+                    if self.db_busy { motion::orb(ui, Orb::Work) }
                     if ui.link("What is this?").clicked() { self.web("https://github.com/mtkennerly/ludusavi-manifest") }
                 });
             });
@@ -2400,7 +2449,7 @@ impl App {
             card(ui, |ui| {
                 ui.label(bold(concat!("GameHub ", env!("CARGO_PKG_VERSION")), 17.0));
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!self.checking, Button::new("Check for updates")).clicked() {
+                    if motion::morph(ui, !self.checking, "check", if self.checking { "Checking…" } else { "Check for updates" }).clicked() {
                         match self.got.clone() {
                             Some(v) => self.updated = Some(v),
                             None => {
@@ -2410,7 +2459,7 @@ impl App {
                             }
                         }
                     }
-                    if self.checking { ui.spinner(); }
+                    if self.checking { motion::orb(ui, Orb::Look) }
                     if ui.button("Open data folder").clicked() { let _ = shell_open(&data_dir().to_string_lossy(), "", ""); }
                     if ui.button("Quit completely").on_hover_text("Also removes the icon by the clock, so play time is no longer recorded").clicked() {
                         crate::track::quit();
@@ -2474,6 +2523,7 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut Ui, _f: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        motion::set(self.set.motion);
         if let Some(c) = _f.info().cpu_usage { mark(&format!("frame {:.2}", c * 1000.0)); }
         self.events();
         let clock = ctx.input(|i| i.time);
@@ -2569,6 +2619,7 @@ impl eframe::App for App {
             let lock = self.wiz.as_ref().is_some_and(|w| w.removing);
             ui.spacing_mut().item_spacing.y = 6.0;
             let mut low = 0.0;
+            let (light, mut lit) = (ui.painter().add(Shape::Noop), None);
             for (i, p, n) in [(0, Page::Library, "Library"), (1, Page::Dashboard, "Dashboard"), (5, Page::Calendar, "Calendar"), (2, Page::Extract, "Extract & Merge"), (3, Page::Setups, "Game Setups"), (4, Page::Settings, "Settings")] {
                 let on = self.page == p || (p == Page::Library && matches!(self.page, Page::Game(_) | Page::Uninstall));
                 // The calendar belongs to the dashboard, so it sits one step in.
@@ -2583,7 +2634,8 @@ impl eframe::App for App {
                 }
                 let a = ctx.animate_bool(resp.id.with("on"), on);
                 let h = ctx.animate_bool(resp.id, resp.hovered() || resp.has_focus());
-                ui.painter().rect_filled(r, 13.0, CARD.gamma_multiply((a + 0.45 * h).min(1.0)));
+                if on { lit = Some(r) }
+                ui.painter().rect_filled(r, 13.0, CARD.gamma_multiply(0.45 * h * (1.0 - a)));
                 let c = DIM.lerp_to_gamma(TEXT, a.max(h));
                 nav_icon(ui.painter(), pos2(r.left() + 24.0, r.center().y), i, DIM.lerp_to_gamma(WARM, a));
                 ui.painter().text(pos2(r.left() + 46.0, r.center().y), Align2::LEFT_CENTER, n, FontId::new(15.0, FontFamily::Name("bold".into())), c);
@@ -2592,6 +2644,7 @@ impl eframe::App for App {
                     self.wiz = None;
                 }
             }
+            if let Some(r) = lit { ui.painter().set(light, Shape::rect_filled(motion::follow(&ctx, r), 13.0, CARD)) }
             if self.ex.running.is_some() && self.page != Page::Extract {
                 ui.add_space(10.0);
                 busy(ui, "Extracting…");

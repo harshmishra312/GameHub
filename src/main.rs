@@ -9,6 +9,7 @@ mod extract;
 mod fx;
 mod icons;
 mod library;
+mod motion;
 mod savedb;
 mod picks;
 mod saves;

@@ -2,6 +2,7 @@
 use crate::config::{Settings, app_dir, data_dir};
 use crate::db::{Db, Game};
 use crate::fx;
+use crate::motion;
 use crate::picks::{self, Face, Glyph, Group, Kid, Picks};
 use crate::saves::{Grade, Hit};
 use crate::ui::*;
@@ -224,7 +225,7 @@ fn tiles(ui: &mut Ui, v: &[(Glyph, Color32, &str, &str)], state: impl Fn(usize) 
                 Mark::Switch => {
                     let q = Rect::from_center_size(pos2(r.right() - 38.0, r.top() + 36.0), vec2(40.0, 22.0));
                     p.rect(q, 11.0, LINE.lerp_to_gamma(*col, a), Stroke::new(1.2, tone), StrokeKind::Inside);
-                    p.circle_filled(pos2(q.left() + 11.0 + 18.0 * a, q.center().y), 7.0, TEXT);
+                    motion::knob(ui.ctx(), &p, resp.id, q, on, 7.0, TEXT);
                 }
             }
             ui.painter().rect_stroke(r, 14.0, Stroke::new(1.0 + 0.8 * a, LINE.lerp_to_gamma(*col, a.max(0.6 * hot))), StrokeKind::Inside);
@@ -247,7 +248,7 @@ fn arrow(ui: &mut Ui, on: bool) -> bool {
 }
 fn tri(ui: &mut Ui, on: bool, mixed: bool) -> bool {
     let mut v = on;
-    ui.add(Checkbox::new(&mut v, "").indeterminate(mixed)).clicked()
+    motion::tick(ui, &mut v, mixed).clicked()
 }
 fn look(g: Group) -> (&'static str, Color32) {
     match g {
@@ -268,7 +269,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
 /// A folder's contents, each with its own tick. Opens level by level.
 #[allow(clippy::too_many_arguments)]
 fn inside(ui: &mut Ui, picks: &mut Picks, at: &str, root: &str, whole: bool, depth: usize, col: Color32, want: &mut Vec<PathBuf>) {
-    let Some(Some(v)) = picks.kids.get(at) else { ui.horizontal(|ui| { ui.add_space(30.0 * depth as f32); ui.spinner(); }); return };
+    let Some(Some(v)) = picks.kids.get(at) else { ui.horizontal(|ui| { ui.add_space(30.0 * depth as f32); motion::orb(ui, motion::Orb::Look); }); return };
     let v = v.clone();
     const MOST: usize = 400;
     for k in v.iter().take(MOST) {
@@ -824,8 +825,12 @@ impl Wizard {
             let c = pos2(r.left() + 66.0, r.center().y);
             glow(&p, c, 64.0, col.gamma_multiply(0.7));
             p.circle_filled(c, 28.0, BG);
-            p.circle_stroke(c, 28.0, Stroke::new(2.0, col));
-            paint_glyph(&p, c, if self.failed > 0 { Glyph::Warn } else { Glyph::Check }, col);
+            if self.failed > 0 {
+                p.circle_stroke(c, 28.0, Stroke::new(2.0, col));
+                paint_glyph(&p, c, Glyph::Warn, col);
+            } else {
+                motion::done(&p, c, 28.0, motion::opened(ui.ctx(), Id::unique("cleaned-up")), col);
+            }
             p.rect_stroke(r, 18.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
             let head = if self.gone == 0 { "Nothing was deleted".to_string() } else if here { format!("{} is cleaned up", self.game.name) } else { format!("{} is gone", self.game.name) };
             p.text(pos2(r.left() + 118.0, r.top() + 27.0), Align2::LEFT_TOP, head, FontId::new(24.0, FontFamily::Name("head".into())), TEXT);

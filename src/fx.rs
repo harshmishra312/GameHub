@@ -370,7 +370,7 @@ const BREAK: f32 = 1.25;
 pub const BACK: f32 = 4.2;
 const LAND: f32 = 4.7;
 pub const LEVEL_UP: f32 = 5.8;
-fn smooth(x: f32) -> f32 {
+pub fn smooth(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
 }
